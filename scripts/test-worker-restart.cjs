@@ -161,7 +161,7 @@ async function exercise({ prisma, api, lifecycle, observer, provider, userId, mo
   assert.deepEqual([report.overallScore, report.efficiencyScore, report.qualityScore], mode === 'manual-wins' ? [5, 6, 7] : [8, 7.5, 8.5])
   const latest = await apiJson(await api.get(base + '/report'))
   assert.equal(latest.report.id, report.id)
-  if (mode !== 'manual-wins') assert.deepEqual(finalTask, { status: 'COMPLETED', currentStep: 'REPORT' })
+  assert.deepEqual(finalTask, { status: 'COMPLETED', currentStep: 'REPORT' })
   const last = app.events.at(-1)
   assert.equal(last?.status, 'COMPLETED')
   assert.equal(last.metadata?.outcome, mode === 'before-commit' ? 'created' : 'preserved_on_recovery')

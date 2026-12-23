@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import type { Prisma } from '@prisma/client'
+import type { ModelReport, Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { requireAuth } from '@/lib/session'
 import {
@@ -8,7 +8,10 @@ import {
   serializeVerificationEvidence,
   validateVerificationEvidence,
 } from '@/lib/verification-evidence'
-import { getNextReportVersion, isReportVersionConflict, lockCodingReviewBasis, reportResponseConfig, reportReviewBinding } from '@/lib/report-versioning'
+import {
+  completeScoredTask, findSubmittedReport, getNextReportVersion, identifyRevisionSubmission, isReportVersionConflict,
+  lockCodingReviewBasis, reportResponseConfig, reportReviewBinding, ReportRevisionError, type Submission,
+} from '@/lib/report-versioning'
 import { CodingReviewError, createCodingReview, getCodingReviewSummary } from '@/lib/coding-review'
 import { getTaskAccess, requireAccess } from '@/lib/task-access'
 import { clampDbText, clampRequiredText, DB_TEXT_LIMITS, isValidCuid } from '@/lib/utils'
@@ -22,13 +25,43 @@ function reportAlreadyExists() {
   return NextResponse.json({ error: '该模型已有报告，请刷新后查看或修订。' }, { status: 412 })
 }
 
-async function createStructuredFirstReport(input: unknown, data: Prisma.ModelReportUncheckedCreateInput) {
+function receipt(report: ModelReport, structured: boolean) {
+  return NextResponse.json({
+    report: {
+      ...report, generationConfig: reportResponseConfig(report.generationConfig),
+      codingReviewSummary: !structured ? undefined
+        : getCodingReviewSummary(report.generationConfig, reportReviewBinding(report), report.overallScore),
+    },
+  }, { headers: { 'Cache-Control': 'private, no-store' } })
+}
+
+async function saveInitialReport(
+  taskId: string, data: Prisma.ModelReportUncheckedCreateInput, input: unknown, submission?: Submission,
+) {
   return prisma.$transaction(async tx => {
-    const { task, rubric } = await lockCodingReviewBasis(tx, data.taskModelId)
-    const report = await tx.modelReport.create({ data })
-    const generationConfig = createCodingReview(input, { title: task.title, description: task.description },
-      rubric, report.overallScore, reportReviewBinding(report))
-    return tx.modelReport.update({ where: { id: report.id }, data: { generationConfig } })
+    // Claim v1 before taking the task lock, just like plain and background writers.
+    // Locking the task first can deadlock with a concurrent v1 waiting to publish progress.
+    let report = await tx.modelReport.create({
+      data: { ...data, submission: submission ? { create: submission } : undefined },
+    })
+    // A concurrent screenshot edit must not silently attach stale evidence.
+    const [model] = await tx.$queryRaw<{ verificationScreenshotUrls: string | null }[]>`
+      SELECT "verificationScreenshotUrls" FROM "TaskModel"
+      WHERE "id" = ${data.taskModelId} AND "taskId" = ${taskId} FOR SHARE
+    `
+    const current = parseVerificationEvidence(model?.verificationScreenshotUrls).filter(isAuthenticVerificationEvidence)
+    if (!model || (current.length ? serializeVerificationEvidence(current) : null) !== data.verificationScreenshotUrls) {
+      throw new ReportRevisionError('验收截图已变化，请刷新后核对再提交。', 409)
+    }
+    if (input !== undefined) {
+      const basis = await lockCodingReviewBasis(tx, data.taskModelId)
+      const generationConfig = createCodingReview(input, basis.task, basis.rubric, report.overallScore, reportReviewBinding(report))
+      report = await tx.modelReport.update({ where: { id: report.id }, data: { generationConfig } })
+    }
+    // Serialize competing final reports on the task before counting unscored models.
+    await tx.task.update({ where: { id: taskId }, data: { currentStep: 'REPORT' } })
+    await completeScoredTask(taskId, tx)
+    return report
   })
 }
 
@@ -131,7 +164,14 @@ export async function POST(
       },
     })
     if (!model) return NextResponse.json({ error: '模型不存在' }, { status: 404 })
-    if (firstOnly && model.reports.length) return reportAlreadyExists()
+    // A response can be lost after commit. Reauthenticate and check the scope first,
+    // then resolve that exact request before reading today's mutable rubric or screenshots.
+    const scope = { editedById: session.userId, taskModelId: modelId, parentReportId: null }
+    const submission = firstOnly ? identifyRevisionSubmission(request.headers.get('Idempotency-Key'), scope, body) : undefined
+    if (firstOnly && model.reports.length) {
+      const prior = submission && await findSubmittedReport(submission, scope)
+      return prior ? receipt(prior, codingReview !== undefined) : reportAlreadyExists()
+    }
     if (codingReview !== undefined && !firstOnly) {
       return NextResponse.json({ error: '结构化评分只能随首版评审提交。' }, { status: 400 })
     }
@@ -204,20 +244,19 @@ export async function POST(
       qualityComment: clampRequiredText(qcText, DB_TEXT_LIMITS.COMMENT),
       trajectoryAnalysis: clampDbText(taText || '未提供轨迹截图。', DB_TEXT_LIMITS.ANALYSIS),
     }
-    const report = codingReview === undefined
-      ? await prisma.modelReport.create({ data })
-      : await createStructuredFirstReport(codingReview, data)
-
-    return NextResponse.json({
-      report: {
-        ...report, generationConfig: reportResponseConfig(report.generationConfig),
-        codingReviewSummary: codingReview === undefined ? undefined
-          : getCodingReviewSummary(report.generationConfig, reportReviewBinding(report), report.overallScore),
-      },
-    })
+    if (!firstOnly) return receipt(await prisma.modelReport.create({ data }), false)
+    try {
+      return receipt(await saveInitialReport(id, data, codingReview, submission), codingReview !== undefined)
+    } catch (error) {
+      if (!isReportVersionConflict(error)) throw error
+      // Both requests saw an empty model. The winning transaction is now visible.
+      const winner = submission && await findSubmittedReport(submission, scope)
+      return winner ? receipt(winner, codingReview !== undefined) : reportAlreadyExists()
+    }
   } catch (err) {
-    if (err instanceof CodingReviewError) return NextResponse.json({ error: err.message }, { status: err.status })
-    if (firstOnly && isReportVersionConflict(err)) return reportAlreadyExists()
+    if (err instanceof CodingReviewError || err instanceof ReportRevisionError) {
+      return NextResponse.json({ error: err.message }, { status: err.status })
+    }
     const { message } = safeServerError(err, 'report-create')
     return NextResponse.json({ error: '保存报告失败：' + message }, { status: 500 })
   }

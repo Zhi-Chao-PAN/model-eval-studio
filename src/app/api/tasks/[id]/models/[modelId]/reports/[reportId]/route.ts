@@ -7,6 +7,7 @@ import {
   reportResponseConfig, reportReviewBinding, ReportRevisionError,
 } from '@/lib/report-versioning'
 import { CodingReviewError, getCodingReviewSummary, hasCodingReview, parseCodingReviewInput } from '@/lib/coding-review'
+import { compareSavedReports } from '@/lib/report-comparison'
 import { manualRevisionInput } from '@/lib/report-revision-input'
 import { getTaskAccess, requireAccess } from '@/lib/task-access'
 import { consumeRateLimit, rateLimitResponse } from '@/lib/rate-limit'
@@ -14,7 +15,7 @@ import { isValidCuid } from '@/lib/utils'
 
 // 获取单条报告详情（含生成依据快照）
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string; modelId: string; reportId: string }> },
 ) {
   try {
@@ -34,6 +35,33 @@ export async function GET(
       select: { id: true },
     })
     if (!model) return apiError('模型不存在', 404)
+
+    const targets = new URL(request.url).searchParams.getAll('compareTo')
+    if (targets.length) {
+      const [baseId] = targets
+      if (targets.length !== 1 || !isValidCuid(baseId) || baseId === reportId) {
+        return apiError('请选择另一个有效的基准版', 400)
+      }
+      const rows = await prisma.modelReport.findMany({
+        where: { taskModelId: modelId, id: { in: [baseId, reportId] } },
+        select: {
+          id: true, version: true, parentReportId: true, source: true, generationConfig: true,
+          overallScore: true, qualityScore: true, efficiencyScore: true,
+          overallComment: true, qualityComment: true, efficiencyComment: true,
+          productFeedback: true, trajectoryAnalysis: true, verificationSummary: true, verificationScreenshotUrls: true,
+          parentReport: { select: { taskModelId: true, version: true } },
+        },
+      })
+      const reviews = rows.map(row => ({
+        ...row, parentVersion: row.parentReport?.taskModelId === modelId ? row.parentReport.version : null,
+      }))
+      const base = reviews.find(row => row.id === baseId)
+      const selected = reviews.find(row => row.id === reportId)
+      if (!base || !selected) return apiError('报告不存在', 404)
+      return NextResponse.json(compareSavedReports(base, selected), {
+        headers: { 'Cache-Control': 'private, no-store' },
+      })
+    }
 
     const report = await prisma.modelReport.findFirst({
       where: { id: reportId, taskModelId: modelId },
@@ -58,7 +86,7 @@ export async function GET(
             await findReviewParentVersion(report.parentReportId, modelId))
           : null,
       },
-    })
+    }, { headers: { 'Cache-Control': 'private, no-store' } })
   } catch (err) {
     const { message } = safeServerError(err, 'report-detail')
     return apiError(message, 500)

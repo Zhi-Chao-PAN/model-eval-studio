@@ -106,8 +106,19 @@ export class ReportRevisionError extends Error {
   }
 }
 
-type Submission = Pick<ReportRevisionSubmission, 'id' | 'payloadHash'>
-type RevisionScope = { editedById: string; taskModelId: string; parentReportId: string }
+// Call only after observing a report for a model of this task.
+export function completeScoredTask(taskId: string, db: Prisma.TransactionClient = prisma) {
+  return db.task.updateMany({
+    where: {
+      id: taskId, status: { in: ['DRAFT', 'IN_PROGRESS'] },
+      models: { some: {}, every: { reports: { some: {} } } },
+    },
+    data: { status: 'COMPLETED' },
+  })
+}
+
+export type Submission = Pick<ReportRevisionSubmission, 'id' | 'payloadHash'>
+type RevisionScope = { editedById: string; taskModelId: string; parentReportId: string | null }
 
 export function identifyRevisionSubmission(
   key: string | null, scope: RevisionScope, changes: Record<string, unknown>,
@@ -129,13 +140,19 @@ export function identifyRevisionSubmission(
   }
 }
 
-async function findSubmittedReport(submission: Submission) {
+export async function findSubmittedReport(submission: Submission, scope: RevisionScope) {
   const prior = await prisma.reportRevisionSubmission.findUnique({
     where: { id: submission.id }, include: { report: true },
   })
   if (!prior) return null
+  const { report } = prior
+  if (report.taskModelId !== scope.taskModelId || report.editedById !== scope.editedById
+    || report.parentReportId !== scope.parentReportId || report.source !== 'MANUAL'
+    || (scope.parentReportId === null && report.version !== 1)) {
+    throw new ReportRevisionError('已保存的提交与当前报告不匹配，请核对版本历史。', 409)
+  }
   if (prior.payloadHash !== submission.payloadHash) {
-    throw new ReportRevisionError('此提交标识已用于其他修订内容', 409)
+    throw new ReportRevisionError('此提交标识已用于其他报告内容', 409)
   }
   return prior.report
 }
@@ -279,8 +296,9 @@ export async function createReportRevision(opts: {
   if (!parent) throw new ReportRevisionError('报告不存在', 404)
 
   const { submission } = opts
+  const scope = { editedById: opts.editedById ?? '', taskModelId: opts.taskModelId, parentReportId: opts.parentReportId }
   if (submission) {
-    const previous = await findSubmittedReport(submission)
+    const previous = await findSubmittedReport(submission, scope)
     if (previous) return previous
   }
 
@@ -365,7 +383,7 @@ export async function createReportRevision(opts: {
       if (!isUniqueConstraintError(err)) throw err
       // Another transaction may have committed this submission while we allocated a version.
       if (submission) {
-        const winner = await findSubmittedReport(submission)
+        const winner = await findSubmittedReport(submission, scope)
         if (winner) return winner
       }
       if (attempt === MAX_RETRIES - 1) break

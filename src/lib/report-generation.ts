@@ -45,6 +45,7 @@ import {
   type RubricData,
 } from '@/lib/rubric-templates'
 import {
+  completeScoredTask,
   isReportVersionConflict,
   buildGenerationSnapshot,
   buildGenerationConfig,
@@ -447,17 +448,6 @@ export async function generateInitialReportForModel(
   if (!writes) return null
 
   return { report: writes[0], reportText, tokenInput, tokenOutput }
-}
-
-// Call only after observing a report for a model of this task.
-export function completeScoredTask(taskId: string) {
-  return prisma.task.updateMany({
-    where: {
-      id: taskId, status: { in: ['DRAFT', 'IN_PROGRESS'] },
-      models: { some: {}, every: { reports: { some: {} } } },
-    },
-    data: { status: 'COMPLETED' },
-  })
 }
 
 // ---- helpers ----

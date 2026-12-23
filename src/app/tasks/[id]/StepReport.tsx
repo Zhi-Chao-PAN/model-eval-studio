@@ -21,6 +21,7 @@ import { WorkingStatus } from '@/components/working-status'
 import { VerificationEvidencePanel } from '@/components/tasks/VerificationEvidencePanel'
 import { cn, isValidCuid } from '@/lib/utils'
 import { isAuthenticVerificationEvidence, parseVerificationEvidence } from '@/lib/verification-evidence'
+import { ReportComparisonPanel } from './ReportComparisonPanel'
 import { CodingReviewFields, matchesCodingReceipt, readCodingDraft, type TaskCodingDraft } from './CodingReviewFields'
 
 interface ReportVersion {
@@ -375,15 +376,12 @@ export default function StepReport({ task, onRefresh }: Props) {
       setReviseSaving(true)
       const payload = JSON.stringify(body)
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-      if (parent) {
-        if (draft.attempt?.body !== payload) {
-          const bytes = crypto.getRandomValues(new Uint8Array(16))
-          draft.attempt = { body: payload, key: Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('') }
-        }
-        headers['Idempotency-Key'] = draft.attempt.key
-      } else {
-        headers['If-None-Match'] = '*'
+      if (draft.attempt?.body !== payload) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16))
+        draft.attempt = { body: payload, key: Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('') }
       }
+      headers['Idempotency-Key'] = draft.attempt.key
+      if (!parent) headers['If-None-Match'] = '*'
       const res = await fetch(draft.url, {
         method: 'POST',
         headers,
@@ -981,6 +979,12 @@ export default function StepReport({ task, onRefresh }: Props) {
                         <div className="text-[10px] text-amber-400 text-center py-1 flex items-center justify-center gap-1">
                           <AlertTriangle className="h-3 w-3" /> {detailError}
                         </div>
+                      )}
+
+                      {selectedReportDetail && reportVersions.length > 1 && (
+                        <ReportComparisonPanel key={selectedReportDetail.id}
+                          modelUrl={`/api/tasks/${task.id}/models/${selectedModel.id}`}
+                          selected={selectedReportDetail} versions={reportVersions} />
                       )}
 
                       {viewedReport && <div className="space-y-1">

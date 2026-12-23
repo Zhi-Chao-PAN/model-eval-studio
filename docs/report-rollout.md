@@ -4,7 +4,7 @@
 
 1. 记录当前应用提交、Prisma 迁移状态及待处理的工作流。为数据库创建备份并在独立环境验证还原。下列测试只使用合成数据，不能替代自己的恢复演练。
 2. 核对 Node.js 22.18+、pnpm 9.15.9 与锁定的 Prisma 5.22。离线运行需要本平台的 pnpm 依赖缓存和 Prisma 引擎缓存。先在相同平台的测试环境安装并运行 `pnpm db:generate`。
-3. 在包含公开基线 `3c7628d` 的完整克隆中，按 [README 的 PostgreSQL 准备步骤](../README.md#postgresql-服务端工具) 设置 `PG_BIN`。可以设置 `FIXTURE_PG_ROOT` 为有写权限的临时目录，用于存放一次性测试库。测试创建私有 Unix socket，关闭数据库后清理测试目录。
+3. 在包含公开基线 `3c7628d` 的完整克隆中，按 [README 的 PostgreSQL 准备步骤](../README.md#postgresql-服务端工具) 设置 `PG_BIN`。可以设置 `FIXTURE_PG_ROOT` 为有写权限的临时目录，用于存放一次性测试库和演练中的应用副本。测试创建私有 Unix socket，关闭数据库后清理测试目录。
 
 ```sh
 node scripts/test-report-revision-migration.cjs "$PG_BIN"

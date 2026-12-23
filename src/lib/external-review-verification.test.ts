@@ -165,3 +165,20 @@ test('CLI distinguishes legitimate legacy evidence gaps from damaged or unknown 
   verify({ ...data, evidence: { ...data.evidence, status: 'unavailable', reason: 'no-versioned-inputs' } }, 1, /已保存的证据损坏/)
   verify({ ...data, evidence: { status: 'unknown' } }, 1, /未知的证据状态/)
 })
+
+test('CLI refuses unexpected internal fields before printing the review, including nested fields', () => {
+  const data = sample()
+  for (const section of [data, data.report, data.report.parent, data.evidence, data.evidence.binding,
+    data.evidence.task, data.evidence.input, data.evidence.calculation, data.evidence.decision]) {
+    Object.assign(section, { internal: 'private-marker' })
+    const out = verify(data, 1, /未定义字段/)
+    assert.doesNotMatch(out, /private-marker|核验通过|report-two/)
+    Reflect.deleteProperty(section, 'internal')
+  }
+})
+
+test('CLI does not print a malformed file fragment on JSON syntax errors', () => {
+  const file = join(directory, 'malformed-export.json')
+  writeFileSync(file, 'private-marker-invalid-json')
+  assert.doesNotMatch(verifyFile(file, 1, /无法读取有效 JSON/), /private-marker/)
+})

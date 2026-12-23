@@ -68,7 +68,29 @@ async function saveInitial(page, structured) {
   await input('产物质量评论').fill(qualityComment)
   await input('综合评价').fill('清单提供了起点，但尚未满足交接流程。')
   if (structured) await input('综合分调整理由').fill(reason)
-  await dialog.getByRole('button', { name: '保存首评' }).click()
+  const save = dialog.getByRole('button', { name: '保存首评' })
+  if (structured) {
+    let committed
+    let originalKey
+    const path = '**/models/*/report'
+    await page.route(path, async route => {
+      originalKey = route.request().headers()['idempotency-key']
+      const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 })
+      committed = (await response.json()).report
+      await response.dispose()
+      await route.abort('connectionreset')
+    }, { times: 1 })
+    await save.click()
+    await dialog.getByRole('alert').filter({ hasText: '原样重试' }).waitFor()
+    assert.ok(originalKey && committed?.id)
+    const [retry] = await Promise.all([page.waitForResponse(path), save.click()])
+    assert.equal(retry.status(), 200)
+    assert.equal(retry.request().headers()['idempotency-key'], originalKey)
+    assert.deepEqual((await retry.json()).report, committed)
+    console.log('PASS 首评落库后中断响应，同一弹窗原样重试返回原有 v1 和评分依据')
+  } else {
+    await save.click()
+  }
   await dialog.waitFor({ state: 'hidden' })
   await page.getByText(qualityComment, { exact: true }).waitFor()
 }

@@ -145,10 +145,32 @@ async function runCases(prisma) {
   assert.equal(await count(), countBeforeConflict)
   assert.deepEqual(await read(root.id), root)
 
+  const detail = require('../src/app/api/tasks/[id]/models/[modelId]/reports/[reportId]/route.ts').GET
+  function compare(actor, target, against) {
+    return session.run(actor && { userId: actor.id, role: 'USER' },
+      () => detail(new Request('http://localhost/report?compareTo=' + against),
+        { params: Promise.resolve({ id: task.id, modelId: model.id, reportId: target }) }))
+  }
+  const compared = await compare(viewer, full.id, partial.id)
+  assert.equal(compared.status, 200)
+  assert.equal(compared.headers.get('cache-control'), 'private, no-store')
+  const comparison = await compared.json()
+  assert.deepEqual(comparison.scores.map(item => item.delta), [-2, -1.5, -1])
+  assert.equal(comparison.base.id, partial.id)
+  assert.equal(comparison.selected.id, full.id)
+  assert.doesNotMatch(JSON.stringify(comparison), /generationConfig|screenshotUrls|synthetic-screenshot|editedById|fixture|父版备注/)
+  assert.equal((await compare(viewer, full.id, full.id)).status, 400)
+  assert.equal((await compare(viewer, full.id, partial.id + '&compareTo=' + root.id)).status, 400)
+  assert.equal((await compare(viewer, full.id, 'bad')).status, 400)
+  assert.equal((await compare(null, full.id, partial.id)).status, 401)
+  assert.equal((await compare(outsider, full.id, partial.id)).status, 404)
   const oldFields = { ...rootFields, trajectoryAnalysis: null, overallComment: '旧'.repeat(DB_TEXT_LIMITS.COMMENT + 1) }
   const legacy = await prisma.modelReport.create({ data: { taskModelId: other.id, ...oldFields } })
   // PostgreSQL permits non-finite floats in historical data, even though the
   // current Prisma write validator rejects NaN on create().
+  assert.equal((await compare(viewer, full.id, legacy.id)).status, 404)
+  assert.equal((await compare(viewer, legacy.id, partial.id)).status, 404)
+  console.log('Passed: version comparison is viewer-scoped, private, directional and isolated to a single model.')
   await prisma.$executeRaw`UPDATE "ModelReport" SET "qualityScore" = 'NaN'::double precision WHERE id = ${legacy.id}`
   await post(editor, legacy, { qualityComment: '尝试继承无效评分' }, 400, other.id)
   const repaired = await post(editor, legacy, { qualityScore: 9, efficiencyComment: '新'.repeat(DB_TEXT_LIMITS.COMMENT + 1) }, 200, other.id)
@@ -159,6 +181,7 @@ async function runCases(prisma) {
 
   await testRevisionRetries(prisma, task, owner, editor, requestRevision)
   await testManualFirstReport(prisma, task, owner, editor, viewer)
+  await testFirstReportRecovery(prisma)
   await testCodingReviewStorage(prisma)
   await testHumanReviewAfterAI(prisma, task, requestRevision)
 }
@@ -436,6 +459,104 @@ async function testHumanReviewAfterAI(prisma, oldTask, requestRevision) {
   assert.deepEqual(await prisma.modelReport.findUniqueOrThrow({ where: { id: ai.id } }), ai)
   assert.deepEqual(await prisma.modelReport.findUniqueOrThrow({ where: { id } }), v2)
   console.log('Passed: authorized independent Coding review of AI v1, concurrent and stale retries, nested input conflicts, locked current basis, immutable records and ordinary response privacy.')
+}
+
+async function testFirstReportRecovery(prisma) {
+  const { POST } = require('../src/app/api/tasks/[id]/models/[modelId]/report/route.ts')
+  const [owner, editor] = await Promise.all(['first-owner', 'first-editor'].map(username =>
+    prisma.user.create({ data: { username, passwordHash: 'unused' } })))
+  const task = await prisma.task.create({ data: {
+    title: '首评回执测试', userId: owner.id, category: 'CODING', description: '补充合成工单。',
+    status: 'IN_PROGRESS', currentStep: 'ARTIFACT',
+  } })
+  const member = await prisma.taskCollaborator.create({ data: { taskId: task.id, userId: editor.id, role: 'EDITOR' } })
+  const [a, b] = await Promise.all(['First-A', 'First-B'].map(modelCode =>
+    prisma.taskModel.create({ data: { taskId: task.id, modelCode } })))
+  const key = randomUUID()
+  const payload = { overallScore: 8, qualityScore: 7.5, efficiencyScore: 8.5, qualityComment: '合成质量',
+    overallComment: '合成评语', efficiencyComment: '合成效率' }
+  const structured = { ...payload, codingReview: {
+    expectedTitle: task.title, expectedPrompt: task.description,
+    points: { requirementCompletion: 4, codeQuality: 2, trajectoryQuality: 2 },
+    conditions: { coreIncomplete: false, unverifiableWithoutFix: false, offTopic: false },
+  } }
+  function send(model, body, actor = editor, token = key) {
+    const headers = { 'Content-Type': 'application/json', 'If-None-Match': '*', 'Idempotency-Key': token }
+    const request = new Request('http://localhost/report', { method: 'POST', headers, body: JSON.stringify(body) })
+    return session.run({ userId: actor.id, role: 'USER' },
+      () => POST(request, { params: Promise.resolve({ id: task.id, modelId: model.id }) }))
+  }
+  const readTask = () => prisma.task.findUniqueOrThrow({ where: { id: task.id } })
+  async function readReport(response) {
+    const body = await response.json()
+    assert.equal(response.status, 200, body.error)
+    assert.equal(body.report.generationConfig, null)
+    return body.report
+  }
+  const saved = await readReport(await send(a, structured))
+  const retry = await readReport(await send(a, { codingReview: structured.codingReview, ...payload }))
+  assert.deepEqual(retry, saved)
+  assert.equal(retry.codingReviewSummary.suggestedOverall, 8)
+  assertFields(await readTask(), { currentStep: 'REPORT', status: 'IN_PROGRESS' })
+  assert.equal((await send(a, { ...structured, overallScore: 7 })).status, 409)
+  assert.equal((await send(a, structured, owner)).status, 412)
+  assert.equal((await send(a, structured, editor, randomUUID())).status, 412)
+  assert.equal((await send(b, payload, editor, 'invalid key')).status, 400)
+  await prisma.task.update({ where: { id: task.id }, data: { description: '新版题面。' } })
+  assert.deepEqual(await readReport(await send(a, structured)), saved)
+  assert.equal((await send(b, structured)).status, 409)
+  assert.equal(await prisma.modelReport.count({ where: { taskModelId: b.id } }), 0)
+  assert.equal((await readTask()).status, 'IN_PROGRESS')
+
+  // An edit between the initial read and the insert must roll back the report and its receipt.
+  const image = { id: 'replacement', name: 'synthetic', source: 'tester_upload', dataUrl: 'data:image/png;base64,AA==' }
+  let changeEvidence = true
+  prisma.$use(async (query, next) => {
+    if (changeEvidence && query.model === 'ModelReport' && query.action === 'create' && query.args.data.taskModelId === b.id) {
+      changeEvidence = false
+      await prisma.taskModel.update({ where: { id: b.id }, data: { verificationScreenshotUrls: JSON.stringify([image]) } })
+    }
+    return next(query)
+  })
+  assert.equal((await send(b, payload)).status, 409)
+  assert.equal(await prisma.modelReport.count({ where: { taskModelId: b.id } }), 0)
+  await prisma.taskModel.update({ where: { id: b.id }, data: { verificationScreenshotUrls: null } })
+  const both = await Promise.all([send(b, payload), send(b, payload)])
+  const [first, second] = await Promise.all(both.map(readReport))
+  assert.deepEqual(first, second)
+  assert.notEqual(first.id, saved.id)
+  assertFields(await readTask(), { currentStep: 'REPORT', status: 'COMPLETED' })
+  const where = { taskModelId: { in: [a.id, b.id] } }
+  assert.equal(await prisma.modelReport.count({ where }), 2)
+  assert.equal(await prisma.reportRevisionSubmission.count({ where: { report: where } }), 2)
+  // A plain reviewer holds v1 while a structured reviewer tries to insert it.
+  // Neither transaction may acquire the task lock in the opposite order.
+  const third = await prisma.taskModel.create({ data: { taskId: task.id, modelCode: 'First-C' } })
+  const ready = Promise.withResolvers()
+  const inserted = Promise.withResolvers()
+  prisma.$use(async (query, next) => {
+    if (query.model !== 'ModelReport' || query.action !== 'create' || query.args.data.taskModelId !== third.id) {
+      return next(query)
+    }
+    if (query.args.data.editedById === editor.id) {
+      ready.resolve()
+      await inserted.promise
+      return next(query)
+    }
+    await ready.promise
+    try { return await next(query) } finally { inserted.resolve() }
+  })
+  const timeout = setTimeout(() => { ready.resolve(); inserted.resolve() }, 3500)
+  try {
+    const racing = await Promise.all([send(third, payload, owner), send(third, {
+      ...structured, codingReview: { ...structured.codingReview, expectedPrompt: '新版题面。' },
+    })])
+    assert.deepEqual(racing.map(r => r.status), [200, 412])
+    assert.equal(await prisma.modelReport.count({ where: { taskModelId: third.id } }), 1)
+  } finally { clearTimeout(timeout) }
+  await prisma.taskCollaborator.delete({ where: { id: member.id } })
+  assert.equal((await send(a, structured)).status, 404)
+  console.log('Passed: conditional first reviews have replayable receipts, per-model isolation, permission checks and atomic progress.')
 }
 
 async function testManualFirstReport(prisma, task, owner, editor, viewer) {

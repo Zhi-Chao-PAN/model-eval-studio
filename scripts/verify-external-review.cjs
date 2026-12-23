@@ -36,9 +36,28 @@ function canonicalJson(value) {
   return JSON.stringify(value)
 }
 
+// Reject unexpected fields before printing data. A valid score does not make
+// an accidentally attached internal configuration appropriate for review.
+function allowedFields(value, names) {
+  if (object(value)) {
+    check(Object.keys(value).every(key => names.includes(key)), '外审文件包含未定义字段，请重新导出并核对交付范围')
+  }
+}
+
 function verify(data) {
   check(data?.format === 'model-eval-studio/external-review' && data.version === 1, '未知的外审文件格式或版本')
   const { report, evidence } = data
+  allowedFields(data, ['format', 'version', 'report', 'evidence'])
+  allowedFields(report, ['id', 'version', 'parent', 'latestVersion', 'source', 'overallScore', 'qualityScore', 'efficiencyScore'])
+  allowedFields(report?.parent, ['id', 'version'])
+  if (evidence?.status === 'available') {
+    allowedFields(evidence, ['status', 'binding', 'task', 'rule', 'input', 'calculation', 'decision'])
+    allowedFields(evidence.binding, ['reportId', 'reportVersion', 'parentReportId', 'parentVersion'])
+    allowedFields(evidence.task, ['title', 'prompt'])
+    allowedFields(evidence.input, ['points', 'conditions'])
+    allowedFields(evidence.calculation, ['rawTotal', 'triggeredCaps', 'cappedTotal', 'roundingApplied', 'suggestedOverall'])
+    allowedFields(evidence.decision, ['recordedOverall', 'overrideReason'])
+  }
   check(object(report) && nonblank(report.id) && integer(report.version, 1), '报告身份或采用版本缺失/无效')
   check(integer(report.latestVersion, report.version), '最新版本早于采用版本或无效')
   check(report.parent === null || (object(report.parent) && nonblank(report.parent.id)
@@ -103,7 +122,14 @@ function verify(data) {
 
 try {
   check(process.argv.length === 3, '用法：node verify-external-review.cjs <报告.json>')
-  process.exitCode = verify(JSON.parse(readFileSync(process.argv[2], 'utf8')))
+  let data
+  try {
+    data = JSON.parse(readFileSync(process.argv[2], 'utf8'))
+  } catch {
+    // Node syntax errors can include verbatim fragments from a confidential file.
+    throw new Error('无法读取有效 JSON，请核对文件路径、编码和格式')
+  }
+  process.exitCode = verify(data)
 } catch (error) {
   console.error('核验失败：' + error.message)
   process.exitCode = 1

@@ -28,7 +28,8 @@ import {
   type ArtifactEvidence,
 } from '@/lib/artifact-evidence-chain'
 import { runSafeArtifactAutoRunner } from '@/lib/artifact-auto-runner'
-import { completeScoredTask, generateInitialReportForModel } from '@/lib/report-generation'
+import { completeScoredTask } from '@/lib/report-versioning'
+import { generateInitialReportForModel } from '@/lib/report-generation'
 
 export const ARTIFACT_ANALYSIS_RUN_STATUS = {
   QUEUED: 'QUEUED',
