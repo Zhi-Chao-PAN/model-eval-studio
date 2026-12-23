@@ -95,6 +95,7 @@ async function exercise(mode, { prisma, api, userId, observer, proxy, provider, 
     gate.release()
     const dropped = await bounded('verified, withheld 200 acknowledgement', lost)
     assert.equal(dropped.status, 200)
+    console.log('Validated Workflow acknowledgement encoding:', dropped.encoding)
     assert.equal(dropped.outcome, 'ack-lost')
     assert.ok(dropped.upstreamFinishedAt <= dropped.at)
     await until('the queue client to observe the lost response', () => warnings.transport > initialWarnings)

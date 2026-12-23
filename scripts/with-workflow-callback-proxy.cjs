@@ -1,6 +1,7 @@
 const { once } = require('node:events')
 const { createServer, request } = require('node:http')
 const { join } = require('node:path')
+const { gunzipSync, inflateSync, brotliDecompressSync } = require('node:zlib')
 
 // A 2xx containing timeoutSeconds is a request for another delivery. Only
 // withhold the pinned SDK's ordinary acknowledgement, after consuming its end.
@@ -13,11 +14,25 @@ async function verifyAck(reply) {
     if (size > 4096) throw new Error('Unexpectedly large callback acknowledgement')
     chunks.push(chunk)
   }
+  // node:http exposes the encoded response. Next may compress the small JSON
+  // acknowledgement. Bound both wire and decoded size before validating it.
+  const encoding = reply.headers['content-encoding'] || 'identity'
+  const bytes = Buffer.concat(chunks)
+  const options = { maxOutputLength: 4096 }
+  let decoded
+  switch (encoding) {
+    case 'identity': decoded = bytes; break
+    case 'gzip': decoded = gunzipSync(bytes, options); break
+    case 'deflate': decoded = inflateSync(bytes, options); break
+    case 'br': decoded = brotliDecompressSync(bytes, options); break
+    default: throw new Error('Unknown Workflow acknowledgement encoding')
+  }
   let ack
-  try { ack = JSON.parse(Buffer.concat(chunks).toString()) } catch {}
+  try { ack = JSON.parse(decoded.toString()) } catch {}
   if (!reply.complete || ack?.ok !== true || Object.keys(ack).length !== 1) {
     throw new Error('Selected callback did not return the expected Workflow acknowledgement')
   }
+  return encoding
 }
 
 // Only the SDK returns through this proxy. The launcher probes the original
@@ -98,7 +113,7 @@ async function withWorkflowCallbackProxy(visit) {
           (!loss.stepId || loss.stepId === stepId) && (!loss.messageId || loss.messageId === messageId)) {
         ackLoss = undefined
         async function withhold() {
-          await verifyAck(reply)
+          event.encoding = await verifyAck(reply)
           event.status = reply.statusCode
           event.upstreamFinishedAt = performance.now()
           await loss.verifyPersisted(event)
@@ -171,4 +186,4 @@ async function withWorkflowCallbackProxy(visit) {
   }
 }
 
-module.exports = { withWorkflowCallbackProxy }
+module.exports = { verifyAck, withWorkflowCallbackProxy }
