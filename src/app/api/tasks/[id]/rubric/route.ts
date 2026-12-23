@@ -15,7 +15,7 @@ import { isValidCuid } from '@/lib/utils'
 
 // 获取任务的评分规则
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
   try {
@@ -28,27 +28,26 @@ export async function GET(
     const denied = requireAccess(access, 'VIEWER')
     if (denied) return apiError(denied.error, denied.status)
 
-    const rubricRecord = await prisma.evaluationRubric.findUnique({
-      where: { taskId: id },
-    })
-
+    const includeReviewTask = new URL(request.url).searchParams.get('reviewBasis') === '1'
     const task = await prisma.task.findUnique({
       where: { id },
-      select: { category: true, requirementType: true },
+      select: {
+        category: true, requirementType: true, title: includeReviewTask, description: includeReviewTask,
+        rubric: { select: { templateType: true, dimensionsJson: true, overallFormula: true } },
+      },
     })
+    if (!task) return apiError('任务不存在', 404)
 
-    if (rubricRecord) {
-      const rubric: RubricData = {
-        templateType: rubricRecord.templateType as RubricData['templateType'],
-        dimensions: parseDimensions(rubricRecord.dimensionsJson),
-        overallFormula: rubricRecord.overallFormula || '',
-      }
-      return NextResponse.json({ rubric, isCustom: true })
-    }
-
-    // 没有自定义 rubric，返回基于任务类型的默认模板
-    const defaultRubric = getDefaultRubric(task?.category || task?.requirementType)
-    return NextResponse.json({ rubric: defaultRubric, isCustom: false })
+    const rubric: RubricData = task.rubric ? {
+      templateType: task.rubric.templateType as RubricData['templateType'],
+      dimensions: parseDimensions(task.rubric.dimensionsJson),
+      overallFormula: task.rubric.overallFormula || '',
+    } : getDefaultRubric(task.category || task.requirementType)
+    const result = { rubric, isCustom: Boolean(task.rubric) }
+    if (includeReviewTask) return NextResponse.json({
+      ...result, reviewTask: { title: task.title, prompt: task.description ?? '' },
+    }, { headers: { 'Cache-Control': 'private, no-store' } })
+    return NextResponse.json(result)
   } catch (err) {
     const { message } = safeServerError(err, 'rubric-get')
     return apiError(message, 500)

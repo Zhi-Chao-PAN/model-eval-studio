@@ -30,6 +30,7 @@ export type ModelView = Omit<Serialized<TaskModel>, 'screenshotUrls' | 'verifica
 }
 
 export type TaskView = Serialized<Task> & {
+  canEditReports?: boolean
   user?: { username: string }
   attachments: Serialized<TaskAttachment>[]
   models: ModelView[]

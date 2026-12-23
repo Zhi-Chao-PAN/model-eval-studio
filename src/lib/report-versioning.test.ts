@@ -1,6 +1,31 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { hashContent, buildGenerationSnapshot, buildGenerationConfig } from './report-versioning'
+import { hashContent, buildGenerationSnapshot, buildGenerationConfig, identifyRevisionSubmission, ReportRevisionError } from './report-versioning'
+
+test('a submission belongs to one editor, model and parent; JSON field order does not change it', () => {
+  const scope = { editedById: 'editor-a', taskModelId: 'model-a', parentReportId: 'parent-a' }
+  const patch = { qualityScore: 7.5, editNote: '合成说明' }
+  const first = identifyRevisionSubmission('request-1', scope, patch)!
+  // Legacy revisions produced these hashes for the same synthetic scalar payload.
+  // An identical retry after an upgrade must still resolve to its existing row.
+  assert.deepEqual(first, {
+    id: '542c25d2b55dd2ec5e25073f9dc207cdbf1981ccb2f3003facc1542ab3449927',
+    payloadHash: '333b5b190af29e4d2e97632f068096469b033cc1df14e54852a62bda75440275',
+  })
+  assert.deepEqual(identifyRevisionSubmission('request-1', scope, { editNote: patch.editNote, qualityScore: 7.5 }), first)
+  const otherPatch = identifyRevisionSubmission('request-1', scope, { qualityScore: 8 })!
+  assert.equal(otherPatch.id, first.id)
+  assert.notEqual(otherPatch.payloadHash, first.payloadHash)
+  for (const field of ['editedById', 'taskModelId', 'parentReportId'] as const) {
+    assert.notEqual(identifyRevisionSubmission('request-1', { ...scope, [field]: 'other' }, patch)?.id, first.id)
+  }
+  assert.notEqual(identifyRevisionSubmission('request-2', scope, patch)?.id, first.id)
+  assert.equal(identifyRevisionSubmission(null, scope, patch), undefined)
+  for (const invalid of ['', 'two keys', 'x'.repeat(129)]) {
+    assert.throws(() => identifyRevisionSubmission(invalid, scope, patch),
+      (error: unknown) => error instanceof ReportRevisionError && error.status === 400)
+  }
+})
 
 test('hashContent: null/undefined/空串返回 undefined', () => {
   assert.equal(hashContent(null), undefined)

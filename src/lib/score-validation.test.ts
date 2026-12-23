@@ -47,6 +47,11 @@ test('validateScores: 综合分非整数拒绝', () => {
   assert.match(err!, /综合评分.*步长/)
 })
 
+test('values close to an allowed score still have to fall on the exact step', () => {
+  assert.ok(validateScores({ overallScore: 8.0000000001 }))
+  assert.ok(validateScores({ qualityScore: 7.5000000001 }))
+})
+
 test('validateScores: 效率/质量评分 0.3 步长拒绝', () => {
   const err1 = validateScores({ overallScore: 7, efficiencyScore: 7.3, qualityScore: 7 })
   assert.ok(err1)

@@ -6,7 +6,7 @@ import { FileText, Save, Sparkles, Check, Scale, ChevronDown, ChevronUp, Setting
 import { Button } from '@/components/ui/button'
 import { Input, Textarea, Label } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
-import type { RubricData, RubricDimension } from '@/lib/rubric-templates'
+import { CODING_RUBRIC, type RubricData, type RubricDimension } from '@/lib/rubric-templates'
 
 interface Props {
   task: TaskView
@@ -108,19 +108,8 @@ export default function StepInfo({ task, onUpdate, onNext, onPrev }: Props) {
     }
   }
 
-  // 从预设模板构造完整 rubric（客户端版本，与服务端一致）
   function getFullTemplateRubric(templateKey: string): RubricData | null {
-    if (templateKey === 'CODING') {
-      return {
-        templateType: 'CODING',
-        dimensions: [
-          { key: 'requirementCompletion', label: '需求完成度', weight: 5, description: '决定「能不能用」', scoreRange: [0, 5] },
-          { key: 'codeQuality', label: '代码质量', weight: 3, description: '决定「敢不敢合、好不好维护」', scoreRange: [0, 3] },
-          { key: 'trajectoryQuality', label: '轨迹质量', weight: 2, description: '决定「过程是否可信」', scoreRange: [0, 2] },
-        ],
-        overallFormula: '综合评分 = 需求完成度 + 代码质量 + 轨迹质量（满分 10 分）',
-      }
-    }
+    if (templateKey === 'CODING') return CODING_RUBRIC
     if (templateKey === 'AGENT') {
       return {
         templateType: 'AGENT',

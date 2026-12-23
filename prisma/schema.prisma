@@ -235,6 +235,7 @@ model ModelReport {
   parentReportId      String?  // 上一版本 ID，形成修订链
   parentReport        ModelReport? @relation("ReportRevision", fields: [parentReportId], references: [id], onDelete: SetNull)
   childReports        ModelReport[] @relation("ReportRevision")
+  submission          ReportRevisionSubmission?
   editedById          String?  // 人工修订者用户 ID
   editedBy            User?    @relation("ReportEditor", fields: [editedById], references: [id], onDelete: SetNull)
   editNote            String?  // 修订说明
@@ -256,6 +257,13 @@ model ModelReport {
   @@index([taskModelId, createdAt])
   @@unique([taskModelId, version])
   @@index([parentReportId])
+}
+
+model ReportRevisionSubmission {
+  id          String      @id
+  payloadHash String
+  reportId    String      @unique
+  report      ModelReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
 }
 
 model TaskMessage {

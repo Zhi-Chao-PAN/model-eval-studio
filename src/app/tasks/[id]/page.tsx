@@ -1,5 +1,5 @@
 'use client'
-import type { TaskView } from '@/lib/task-types'
+import type { ArtifactView, TaskView } from '@/lib/task-types'
 import { errorMessage } from '@/lib/api-error'
 import { useCallback, useState, useEffect, useRef, useMemo } from 'react'
 import { useParams, useRouter } from 'next/navigation'
@@ -110,7 +110,7 @@ function TaskEditor({ taskId }: { taskId: string }) {
     }
   }
 
-  const loadTask = useCallback(async (options: { forceStep?: string } = {}) => {
+  const loadTask = useCallback(async (options: { forceStep?: string; keepStep?: boolean } = {}) => {
     const seq = ++loadTaskSeqRef.current
 
     return fetch('/api/tasks/' + taskId).then(async (res) => {
@@ -119,7 +119,7 @@ function TaskEditor({ taskId }: { taskId: string }) {
       if (seq !== loadTaskSeqRef.current) return
       if (data.task) {
         setTask(data.task)
-        setCurrentStep(options.forceStep || data.task.currentStep || 'DESIGN')
+        if (!options.keepStep) setCurrentStep(options.forceStep || data.task.currentStep || 'DESIGN')
       } else if (res.status === 404) {
         router.push('/dashboard')
       } else if (res.status === 401) {
@@ -254,6 +254,20 @@ function TaskEditor({ taskId }: { taskId: string }) {
   function handleTaskUpdate(updated: Partial<TaskView>) {
     setTask((previous) => mergeTaskUpdate(previous, updated))
     if (updated.currentStep) setCurrentStep(updated.currentStep)
+  }
+
+  function addSavedArtifacts(modelId: string, saved: ArtifactView[]) {
+    // A detail read started before this save can still contain the old file list.
+    loadTaskSeqRef.current += 1
+    setTask(current => current && ({
+      ...current,
+      models: current.models.map(model => {
+        if (model.id !== modelId) return model
+        const ids = new Set(model.artifacts.map(file => file.id))
+        const added = saved.filter(file => !ids.has(file.id)).map(({ id, name, size, createdAt }) => ({ id, name, size, createdAt }))
+        return { ...model, artifacts: [...model.artifacts, ...added] }
+      }),
+    }))
   }
 
   const goToStep = useCallback((stepKey: string) => {
@@ -495,7 +509,7 @@ function TaskEditor({ taskId }: { taskId: string }) {
       case 'DESIGN': return <StepDesign task={task} onUpdate={handleTaskUpdate} onGoToInfo={() => goToStep('INFO')} />
       case 'INFO': return <StepInfo task={task} onUpdate={handleTaskUpdate} onNext={() => goToStep('SCREENSHOT')} onPrev={() => goToStep('DESIGN')} />
       case 'SCREENSHOT': return <StepScreenshot task={task} onRefresh={() => loadTask({ forceStep: 'SCREENSHOT' })} onNext={() => goToStep('ARTIFACT')} onPrev={() => goToStep('INFO')} />
-      case 'ARTIFACT': return <StepArtifact task={task} onRefresh={() => loadTask({ forceStep: 'ARTIFACT' })} onNext={() => goToStep('REPORT')} onPrev={() => goToStep('SCREENSHOT')} />
+      case 'ARTIFACT': return <StepArtifact task={task} onSaved={addSavedArtifacts} onRefresh={() => loadTask({ keepStep: true })} onNext={() => goToStep('REPORT')} onPrev={() => goToStep('SCREENSHOT')} />
       case 'REPORT': return <StepReport task={task} onRefresh={() => loadTask({ forceStep: 'REPORT' })} onPrev={() => goToStep('ARTIFACT')} />
       default: return null
     }
@@ -648,7 +662,7 @@ function TaskEditor({ taskId }: { taskId: string }) {
                   <FileText className="h-4 w-4 text-gray-400" />
                   <div>
                     <div className="font-medium">Markdown 报告</div>
-                    <div className="text-[11px] text-gray-500">含概览表格 + 各模型详细分析</div>
+                    <div className="text-[11px] text-gray-500">各模型最新报告及评分概览</div>
                   </div>
                 </button>
               </div>

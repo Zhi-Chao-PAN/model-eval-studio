@@ -39,8 +39,9 @@ AI 驱动的多模型对比评估工具。上传任务要求和多个模型的�
 复制 \`.env.example\` 为 \`.env.local\` 并填写：
 
 \`\`\`env
-# PostgreSQL 数据库（推荐 Neon）
+# 同一 PostgreSQL 数据库和 schema 的运行时与直连地址
 DATABASE_URL="postgresql://..."
+DIRECT_URL="postgresql://..."
 
 # Session 加密（32 位以上随机字符串）
 SESSION_SECRET="your-32-char-session-secret"
@@ -51,29 +52,35 @@ ENCRYPTION_KEY="your-32-char-encryption-key"
 # Vercel Blob（文件上传用，可选）
 BLOB_READ_WRITE_TOKEN=""
 
-# 初始管理员账号
-ADMIN_USERNAME="admin"
-ADMIN_PASSWORD="admin123"
+# 管理员初始化前在本地 .env.local 填写以下两项
+ADMIN_USERNAME=
+ADMIN_PASSWORD=
 \`\`\`
 
 ### 2. 安装依赖
 
 \`\`\`bash
-pnpm install
+pnpm install --frozen-lockfile
 \`\`\`
 
 ### 3. 初始化数据库
 
+使用 Node.js 22.18+ 的 22.x，确认终端没有覆盖文件配置的同名环境变量。首次本地安装请使用专用空库。
+
 \`\`\`bash
-pnpm db:push
 pnpm db:generate
+FORCE_MIGRATE=1 node --env-file=.env.local scripts/migrate-if-production.js
 \`\`\`
+
+首个历史迁移需要已有基础表。误用裸迁移或仅同步表结构后遇到错误，请保留原库。[误跑迁移后的恢复](docs/report-rollout.md#误跑迁移后的恢复)
 
 ### 4. 创建管理员
 
 \`\`\`bash
-pnpm init:admin
+node --env-file=.env.local --import tsx scripts/init-admin.ts
 \`\`\`
+
+两个管理员环境变量都必须由调用方显式提供。首次成功会创建管理员。同名管理员重跑后保留原密码。同名普通用户会使命令失败，其角色和密码保持原值。
 
 ### 5. 启动开发服务器
 
@@ -94,15 +101,10 @@ _（部署按钮待添加）_
 1. Fork 本仓库
 2. 在 Vercel 中导入项目
 3. 添加环境变量（见上）
-4. 数据库：在 Neon 创建数据库，复制连接串到 \`DATABASE_URL\`
+4. 将同一数据库和 schema 的 pooled、直连地址分别填入 \`DATABASE_URL\` 和 \`DIRECT_URL\`。升级已有实例前先完成[发布预检](docs/report-rollout.md)。
 5. 文件上传：开启 Vercel Blob，复制 \`BLOB_READ_WRITE_TOKEN\`
-6. 部署后在控制台执行初始化：
-
-\`\`\`bash
-vercel env pull
-pnpm db:push
-pnpm init:admin
-\`\`\`
+6. 使用 \`pnpm build\` 构建。当 \`VERCEL_ENV=production\` 时，仓库脚本会初始化空 schema 或应用增量迁移。手动发布入口为 \`pnpm db:deploy-prod\`。
+7. 首次部署后，向进程注入目标数据库连接及非空的 \`ADMIN_USERNAME\`、\`ADMIN_PASSWORD\`，然后执行 \`pnpm --silent init:admin\`。
 
 ## 配置 AI 接口
 

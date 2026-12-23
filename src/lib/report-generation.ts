@@ -1,15 +1,6 @@
 import { isRecord } from '@/lib/recognized-models'
 import type { ModelReport } from '@prisma/client'
 import type { ReportTask, ReportModel } from '@/lib/task-types'
-/**
- * 报告生成核心逻辑（非 SSE 版本）。
- *
- * 从 generate-report/route.ts 中提取，供两处使用：
- * 1. API 路由（SSE 流式输出）
- * 2. 服务端静默生成（产物分析完成后自动触发）
- *
- * 通过 onPhase / onDelta 回调解耦输出方式。
- */
 
 import { errorMessage } from '@/lib/api-error'
 import { prisma } from '@/lib/prisma'
@@ -54,7 +45,7 @@ import {
   type RubricData,
 } from '@/lib/rubric-templates'
 import {
-  getNextReportVersion,
+  isReportVersionConflict,
   buildGenerationSnapshot,
   buildGenerationConfig,
 } from '@/lib/report-versioning'
@@ -91,13 +82,12 @@ export interface ReportGenerationResult {
 }
 
 /**
- * 静默生成一份报告（fresh path，不带 adjust）。
- * 返回写入 DB 后的 report 对象。
- * 失败时抛出错误，由调用方处理。
+ * Generate the worker's initial report. A competing first report can arrive
+ * while the provider is streaming. In that case keep it and return null.
  */
-export async function generateReportForModel(
+export async function generateInitialReportForModel(
   options: ReportGenerationOptions,
-): Promise<ReportGenerationResult> {
+): Promise<ReportGenerationResult | null> {
   const { task, model, aiConfig, callbacks = {} } = options
   const { onPhase = () => {}, onDelta = () => {}, onReplace = () => {} } = callbacks
 
@@ -391,9 +381,6 @@ export async function generateReportForModel(
   phase('saving')
   const parsed = validated.parsed
 
-  // 分配版本号
-  const version = await getNextReportVersion(model.id)
-
   // 加载 rubric 用于生成配置快照
   const rubricRecord = await prisma.evaluationRubric.findUnique({
     where: { taskId: task.id },
@@ -427,10 +414,10 @@ export async function generateReportForModel(
     taskType: task.requirementType || task.category || undefined,
   })
 
-  const report = await prisma.modelReport.create({
+  const createReport = prisma.modelReport.create({
     data: {
       taskModelId: model.id,
-      version,
+      version: 1,
       source: 'AI_GENERATED',
       productFeedback: clampRequiredText(parsed.productFeedback, DB_TEXT_LIMITS.COMMENT),
       verificationScreenshotUrls,
@@ -446,20 +433,31 @@ export async function generateReportForModel(
       generationConfig,
     },
   })
-  await prisma.task.update({ where: { id: task.id }, data: { currentStep: 'REPORT' } })
 
-  // 状态机：所有模型都生成了报告 → COMPLETED
-  if (task.status !== 'COMPLETED') {
-    const allModels = await prisma.taskModel.count({ where: { taskId: task.id } })
-    const modelsWithReports = await prisma.taskModel.count({
-      where: { taskId: task.id, reports: { some: {} } },
-    })
-    if (allModels > 0 && allModels === modelsWithReports) {
-      await prisma.task.update({ where: { id: task.id }, data: { status: 'COMPLETED' } })
-    }
-  }
+  // The task row serializes workers finishing different models. A committed
+  // automatic score must also publish its navigation and completion state.
+  const writes = await prisma.$transaction([
+    createReport,
+    prisma.task.update({ where: { id: task.id }, data: { currentStep: 'REPORT' } }),
+    completeScoredTask(task.id),
+  ]).catch((err: unknown) => {
+    if (isReportVersionConflict(err)) return null
+    throw err
+  })
+  if (!writes) return null
 
-  return { report, reportText, tokenInput, tokenOutput }
+  return { report: writes[0], reportText, tokenInput, tokenOutput }
+}
+
+// Call only after observing a report for a model of this task.
+export function completeScoredTask(taskId: string) {
+  return prisma.task.updateMany({
+    where: {
+      id: taskId, status: { in: ['DRAFT', 'IN_PROGRESS'] },
+      models: { some: {}, every: { reports: { some: {} } } },
+    },
+    data: { status: 'COMPLETED' },
+  })
 }
 
 // ---- helpers ----

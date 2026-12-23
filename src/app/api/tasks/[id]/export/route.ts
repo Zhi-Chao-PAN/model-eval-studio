@@ -7,6 +7,9 @@ import { logAudit } from '@/lib/audit'
 import { apiError, safeServerError } from '@/lib/api-error'
 import { getTaskAccess, requireAccess } from '@/lib/task-access'
 import { consumeRateLimit, rateLimitResponse } from '@/lib/rate-limit'
+import { contentDisposition } from '@/lib/download-filename'
+import { buildMarkdownPayload, formatIntegerScore, formatHalfScore, formatReportVersion } from '@/lib/markdown-export'
+import { buildExternalReview } from '@/lib/coding-review'
 import { isValidCuid } from '@/lib/utils'
 
 export const runtime = 'nodejs'
@@ -15,22 +18,11 @@ type ExportReport = Pick<ModelReport, 'id' | 'createdAt' | 'productFeedback' | '
 type ExportTask = Pick<Task, 'id' | 'title' | 'description' | 'requirementType' | 'status' | 'currentStep' | 'createdAt' | 'updatedAt'> & { models: (Pick<TaskModel, 'id' | 'modelCode' | 'displayName' | 'hardMetricsJson'> & { reports: ExportReport[] })[] }
 type SubmissionTask = { models?: { modelCode: string; displayName?: string | null; reports?: (Partial<Omit<ModelReport, 'createdAt' | 'updatedAt' | 'productFeedback'>> & { productFeedback?: string | null })[] }[] }
 
-type ExportFormat = 'zip' | 'json' | 'csv' | 'md' | 'submission-md'
-
-function formatIntegerScore(score: number | null | undefined): string {
-  const value = Number(score)
-  if (!Number.isFinite(value) || value <= 0) return '-'
-  return String(Math.min(10, Math.max(1, Math.round(value))))
-}
-
-function formatHalfScore(score: number | null | undefined): string {
-  const value = Number(score)
-  if (!Number.isFinite(value) || value <= 0) return '-'
-  const normalized = Math.min(10, Math.max(1, Math.round(value * 2) / 2))
-  return Number.isInteger(normalized) ? String(normalized) : normalized.toFixed(1)
-}
+type ExportFormat = 'zip' | 'json' | 'csv' | 'md' | 'submission-md' | 'external-review'
 
 function resolveFormat(searchParams: URLSearchParams): ExportFormat {
+  // A request for external review must never fall through to a broader export.
+  if (searchParams.getAll('format').some(format => format.toLowerCase() === 'external-review')) return 'external-review'
   const raw = (searchParams.get('format') || 'zip').toLowerCase()
   // Submission scope: either the explicit `format=submission-md` alias or
   // `format=md&scope=submission` — both produce the lightweight per-model
@@ -234,94 +226,25 @@ function csvEscape(value: unknown): string {
   return str
 }
 
-/**
- * Build a markdown report document: title, summary table, per-model detailed analysis.
- */
-function buildMarkdownPayload(task: ExportTask): string {
-  const lines: string[] = []
-  lines.push(`# ${task.title}`)
-  lines.push('')
-  if (task.description) {
-    lines.push(task.description)
-    lines.push('')
-  }
-  lines.push(`> 导出时间：${new Date().toLocaleString('zh-CN')}`)
-  lines.push('')
-  lines.push('## 评分概览')
-  lines.push('')
-  lines.push('| 模型 | 综合 | 效率 | 质量 |')
-  lines.push('| --- | --- | --- | --- |')
-  for (const model of task.models) {
-    const report = model.reports?.[0]
-    if (!report) {
-      lines.push(`| ${model.modelCode || model.displayName || '-'} | - | - | - |`)
-      continue
-    }
-    lines.push(`| ${model.modelCode || model.displayName} | ${formatIntegerScore(report.overallScore)} | ${formatHalfScore(report.efficiencyScore)} | ${formatHalfScore(report.qualityScore)} |`)
-  }
-  lines.push('')
-  lines.push('---')
-  lines.push('')
-
-  for (const model of task.models) {
-    const report = model.reports?.[0]
-    const name = model.displayName || model.modelCode
-    lines.push(`## ${name}`)
-    lines.push('')
-    if (!report) {
-      lines.push('*暂无评估报告*')
-      lines.push('')
-      continue
-    }
-    lines.push(`**综合评分：${formatIntegerScore(report.overallScore)} / 10**`)
-    lines.push('')
-    if (report.productFeedback) {
-      lines.push('### 产物效果反馈')
-      lines.push('')
-      lines.push(report.productFeedback)
-      lines.push('')
-    }
-    lines.push(`### 交付效率（${formatHalfScore(report.efficiencyScore)} / 10）`)
-    lines.push('')
-    lines.push(report.efficiencyComment || '（暂无）')
-    lines.push('')
-    lines.push(`### 产物质量（${formatHalfScore(report.qualityScore)} / 10）`)
-    lines.push('')
-    lines.push(report.qualityComment || '（暂无）')
-    lines.push('')
-    if (report.overallComment) {
-      lines.push('### 综合评价')
-      lines.push('')
-      lines.push(report.overallComment)
-      lines.push('')
-    }
-    if (report.trajectoryAnalysis) {
-      lines.push('### 轨迹分析')
-      lines.push('')
-      lines.push(report.trajectoryAnalysis)
-      lines.push('')
-    }
-    if (report.verificationSummary) {
-      lines.push('### 验证说明')
-      lines.push('')
-      lines.push(report.verificationSummary)
-      lines.push('')
-    }
-    lines.push('---')
-    lines.push('')
-  }
-  return lines.join('\n')
-}
-
 function sanitizeFilename(name: string): string {
   // 去除文件名中的非法字符，保留中文、字母、数字、下划线、短横线
-  return name.replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 80) || 'task-export'
+  const sanitized = name.replace(/[\\/:*?"<>|\s]+/g, '_')
+  return Array.from(sanitized).slice(0, 80).join('') || 'task-export'
 }
 
 export async function GET(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const query = new URL(request.url).searchParams
+  const format = resolveFormat(query)
+  const response = await exportTask(request, params, query, format)
+  // A grant, revocation or logout can change the result for the identical download URL.
+  if (format === 'external-review') response.headers.set('Cache-Control', 'private, no-store')
+  return response
+}
+
+async function exportTask(request: Request, params: Promise<{ id: string }>, query: URLSearchParams, format: ExportFormat) {
   const startedAt = Date.now()
   let auditStatus: 'success' | 'error' = 'error'
   let auditError: string | null = null
@@ -329,7 +252,6 @@ export async function GET(
   let taskTitle = ''
   let taskId: string | null = null
   let userId: string | null = null
-  let format: ExportFormat = 'zip'
 
   try {
   const session = await requireAuth()
@@ -349,9 +271,6 @@ export async function GET(
   })
   if (!rl.allowed) return rateLimitResponse(rl)
 
-  const url = new URL(request.url)
-  format = resolveFormat(url.searchParams)
-
   const { access } = await getTaskAccess(id, session)
   const denied = requireAccess(access, 'VIEWER')
   if (denied) {
@@ -359,7 +278,53 @@ export async function GET(
     return apiError(denied.error, denied.status)
   }
 
-  const task = await prisma.task.findUnique({
+  const modelId = query.get('modelId')
+  const reportId = query.get('reportId')
+  if (format === 'external-review') {
+    if (!isValidCuid(modelId) || !isValidCuid(reportId) || query.has('scope') ||
+        ['format', 'modelId', 'reportId'].some(key => query.getAll(key).length !== 1)) {
+      auditError = '外审导出需要单独的格式、模型 ID 和报告 ID'
+      return apiError(auditError, 400)
+    }
+    const modelScope = { taskModelId: modelId, taskModel: { taskId: id } }
+    const [report, latest] = await prisma.$transaction([
+      prisma.modelReport.findFirst({
+        where: { id: reportId, ...modelScope },
+        select: {
+          id: true, version: true, source: true, generationConfig: true,
+          overallScore: true, qualityScore: true, efficiencyScore: true,
+          parentReportId: true,
+          parentReport: { where: modelScope, select: { id: true, version: true } },
+        },
+      }),
+      prisma.modelReport.aggregate({ where: modelScope, _max: { version: true } }),
+    ], { isolationLevel: 'RepeatableRead' })
+    if (!report || latest._max.version === null) {
+      auditError = '所选报告不存在'
+      return apiError(auditError, 404)
+    }
+    const payload = buildExternalReview({
+      id: report.id, version: report.version, parent: report.parentReport, latestVersion: latest._max.version,
+      source: report.source, overallScore: report.overallScore, qualityScore: report.qualityScore,
+      efficiencyScore: report.efficiencyScore, invalidParent: report.parentReportId !== null && !report.parentReport,
+    }, report.generationConfig)
+    modelCount = 1
+    auditStatus = 'success'
+    return new NextResponse(JSON.stringify(payload, null, 2), {
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': contentDisposition(`external-review-v${report.version}.json`),
+      },
+    })
+  }
+  if (modelId !== null || reportId !== null) {
+    if (format !== 'md' || !isValidCuid(modelId) || !isValidCuid(reportId)) {
+      auditError = '导出指定版本需要完整 Markdown 格式及有效的模型和报告 ID'
+      return apiError(auditError, 400)
+    }
+  }
+
+  const taskQuery = prisma.task.findUnique({
     where: { id },
     select: {
       id: true,
@@ -371,17 +336,22 @@ export async function GET(
       createdAt: true,
       updatedAt: true,
       models: {
+        ...(modelId ? { where: { id: modelId } } : {}),
         select: {
           id: true,
           modelCode: true,
           displayName: true,
           hardMetricsJson: true,
           reports: {
-            // 导出只需要最新一版报告的可读字段，不拉 generationSnapshot/generationConfig（@db.Text 大字段）
+            ...(reportId ? { where: { id: reportId } } : {}),
             select: {
               id: true,
               version: true,
               source: true,
+              parentReport: format === 'md' && {
+                where: { taskModel: { taskId: id } },
+                select: { version: true, taskModelId: true },
+              },
               createdAt: true,
               productFeedback: true,
               verificationSummary: true,
@@ -401,21 +371,39 @@ export async function GET(
       },
     },
   })
+  // Read the chosen revision and the same model's maximum version from one snapshot.
+  const [task, latestForSelection] = modelId && reportId
+    ? await prisma.$transaction([
+        taskQuery,
+        prisma.modelReport.aggregate({
+          where: { taskModelId: modelId, taskModel: { taskId: id } },
+          _max: { version: true },
+        }),
+      ], { isolationLevel: 'RepeatableRead' })
+    : [await taskQuery, null]
   if (!task) {
     auditError = '任务不存在'
     return apiError('任务不存在', 404)
   }
 
+  const selectedModel = task.models[0]
+  const selectedReport = selectedModel?.reports[0]
+  if (reportId && !selectedReport) {
+    auditError = '所选报告不存在'
+    return apiError(auditError, 404)
+  }
+
   taskTitle = task.title
   modelCount = task.models.length
   const baseFilename = sanitizeFilename(task.title)
+  auditStatus = 'success'
 
   if (format === 'json') {
     const payload = buildJsonPayload(task)
     return new NextResponse(JSON.stringify(payload, null, 2), {
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        'Content-Disposition': `attachment; filename="${baseFilename}.json"`,
+        'Content-Disposition': contentDisposition(`${baseFilename}.json`),
       },
     })
   }
@@ -427,17 +415,32 @@ export async function GET(
     return new NextResponse(bomCsv, {
       headers: {
         'Content-Type': 'text/csv; charset=utf-8',
-        'Content-Disposition': `attachment; filename="${baseFilename}.csv"`,
+        'Content-Disposition': contentDisposition(`${baseFilename}.csv`),
       },
     })
   }
 
   if (format === 'md') {
-    const markdown = buildMarkdownPayload(task)
+    const models = task.models.map(model => {
+      const report = model.reports[0]
+      return {
+        modelCode: model.modelCode,
+        displayName: model.displayName,
+        latestVersion: latestForSelection ? latestForSelection._max.version : report?.version,
+        reports: report ? [{
+          ...report,
+          parentVersion: report.parentReport?.taskModelId === model.id ? report.parentReport.version : null,
+        }] : [],
+      }
+    })
+    const markdown = buildMarkdownPayload({ title: task.title, description: task.description, models }, new Date())
+    const filename = reportId
+      ? `${baseFilename}-${sanitizeFilename(selectedModel.modelCode)}-${formatReportVersion(selectedReport.version)}.md`
+      : `${baseFilename}.md`
     return new NextResponse(markdown, {
       headers: {
         'Content-Type': 'text/markdown; charset=utf-8',
-        'Content-Disposition': `attachment; filename="${baseFilename}.md"`,
+        'Content-Disposition': contentDisposition(filename),
       },
     })
   }
@@ -447,7 +450,7 @@ export async function GET(
     return new NextResponse(markdown, {
       headers: {
         'Content-Type': 'text/markdown; charset=utf-8',
-        'Content-Disposition': `inline; filename="${baseFilename}-submission.md"`,
+        'Content-Disposition': contentDisposition(`${baseFilename}-submission.md`, 'inline'),
       },
     })
   }
@@ -466,14 +469,14 @@ export async function GET(
 
   const buffer = await zip.generateAsync({ type: 'uint8array' })
 
-  auditStatus = 'success'
   return new NextResponse(new Uint8Array(buffer), {
     headers: {
       'Content-Type': 'application/zip',
-      'Content-Disposition': `attachment; filename="${baseFilename}.zip"`,
+      'Content-Disposition': contentDisposition(`${baseFilename}.zip`),
     },
   })
   } catch (err) {
+    auditStatus = 'error'
     const { message } = safeServerError(err, 'task-export')
     auditError = message
     return apiError('导出任务失败：' + message, 500)

@@ -2,9 +2,45 @@
 
 AI 驱动的多模型对比评估工具。上传任务要求和多个模型的产物，AI 自动生成测试思路、分析截图、深度对比、产出结构化评估报告。
 
-## 免登录演示
+## 免密钥演示
 
-启动开发服务后打开 `/demo`，或在首页点击“免登录查看演示”。固定合成样例展示正确、错误和证据不足三种回答，以及报告人工修订的前后差异。无需邀请码、数据库数据或 API Key；不调用真实模型，不代表真实评测成绩。完整工作台仍需邀请码注册。
+在仓库根目录用 Node.js 22.18 或更新的 22.x（也可用 24.x）运行下面的命令。它会逐项核对三份合成回答，并用工作台的 Markdown 导出器把报告写到终端。这个命令可以离线运行，无需安装项目依赖、创建 `.env` 或连接数据库。
+
+```bash
+node scripts/demo-report.cjs
+```
+
+题目给出上期收入 100、本期收入 125，要求列出算式并用百分比表示增长率。报告保留每份回答和核验依据。
+
+| 回答 | 报告判定 | 核验依据 |
+| --- | --- | --- |
+| A | 符合要求 | 以收入增量 25 除以上期收入 100，得到 25%。 |
+| B | 发现错误 | 提交值为 125%，比参考值高 100 个百分点。 |
+| C | 证据不足 | 只声称已完成，缺少算式、数值和单位。 |
+
+判定规则只适用于这道题的结构化回答。演示没有调用模型，报告中的评分栏用 `-` 表示未评分。要检验判定是否随输入变化，可以在[合成样例](src/lib/demo-evaluation.ts)中移除 A 的 `calculation` 字段，保留 `25%` 的结果后重跑命令，A 的判定会变为“证据不足”。
+
+要在网页中展开证据、查看人工修订示例或下载报告，使用 pnpm 9.15.9 启动本地服务。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm dev --hostname 127.0.0.1
+```
+
+打开 [免登录演示](http://127.0.0.1:3000/demo)，点击「下载 Markdown 报告」。也可以在另一个终端进入仓库根目录，逐字节核对网页下载与命令行输出。内容相同时，`cmp` 静默退出且状态码为 0。
+
+```bash
+node scripts/demo-report.cjs > demo-report.md
+curl -fsS http://127.0.0.1:3000/demo/report | cmp demo-report.md -
+```
+
+要以评审者身份从空工作台创建三道题、给两组匿名回答评分、修订并导出报告，请参阅[人工评审全流程验收手册](docs/reviewer-journey.md)。
+
+用一条 Node 命令即可从公开样例复算 Coding 建议分并核对人工调整理由。[Coding 报告外审手册](docs/external-review.md)
+
+AI 已生成首评时，评审者可在版本历史中独立录入 Coding 分项，留下人工调整理由并下载所选版的单文件。手册提供从回环模拟供应商生成 AI v1 到人工 v2、评语 v3 的浏览器复跑命令。[接手者复跑 AI 首评到人工外审](docs/external-review.md#复跑-ai-首评到人工外审)
+
+要验证后台任务确实被领取、评分写入后能在页面查看，可按[后台评分验收手册](docs/worker-replay.md)启动一次性 PostgreSQL、真实 worker 和本机模拟供应商。
 
 ## 功能特性
 
@@ -13,7 +49,7 @@ AI 驱动的多模型对比评估工具。上传任务要求和多个模型的�
 2. **任务信息 (INFO)** — 填写任务名称、场景分类、需求类型、任务说明，上传相关附件
 3. **测试思路 (IDEA)** — AI 基于任务信息和用户背景，自动生成测试思路和评估维度建议，支持对话调整
 4. **看板识别 (SCREENSHOT)** — 上传执行过程截图和数据看板截图，AI 自动识别模型、提取过程和硬指标
-5. **产物分析 (ARTIFACT)** — 上传各模型的产物文件/文本，AI 进行多维度深度对比分析（后台异步 workflow 处理）
+5. **产物分析 (ARTIFACT)** — 上传文件或粘贴模型原答，保存后即可进入报告页下载原答、人工评分。当前账号已配置 AI 时，保存产物会自动提交后台预分析。
 6. **评估报告 (REPORT)** — 生成第一人称视角的结构化报告（5 个模块：产物效果反馈 / 综合表现 / 交付效率 / 产物质量 / 执行轨迹分析），支持对话微调、一键复制、批量导出
 
 ### 评分模板（Rubric）
@@ -22,10 +58,22 @@ AI 驱动的多模型对比评估工具。上传任务要求和多个模型的�
 - 🧩 **AI Prompt 动态适配**：生成报告时会基于当前任务的 rubric 动态拼装指导文本
 
 ### 报告版本与人工修订
-- 📜 **版本链**：每次 AI 生成或人工修订都会生成新版本，版本号单调递增
-- ✍️ **人工修订**：查看者可基于任一版本创建人工修订版（评分、评论、轨迹、说明均可修改）
+- 📜 **版本链**：每个模型独立记录报告版本号和来源，可在版本历史中核对。
+- ✍️ **人工修订**：有编辑权限的成员可基于任一版本创建人工修订版（评分、评论、轨迹、说明均可修改）。
 - 📷 **生成依据快照**：每个版本记录生成时的 AI 模型、token 用量、产物签名、过程文本哈希、耗时等元信息，便于审计复现
 - 🔀 **修订关系**：parentReportId 形成修订链，版本历史面板可浏览/切换任意历史版本
+
+人工修订只需提交改动的字段。只改质量评语时，新版从所选父版继承评分、其他评语、轨迹和证据。评分、产物效果反馈及三项评语均不接受显式清空。主动清空轨迹会使用“未提供轨迹截图。”占位。修订说明只属于本次修订，可留空。
+
+保存时如果连接中断，保持修订弹窗打开，保留原内容并再次点击保存。若上次已写入，重试会返回同一版本。改动提交内容，或关闭弹窗后重新发起修订，都会视为一次新的提交。
+
+人工修订的 POST 接口接受可选请求头 `Idempotency-Key`，键长 1–128 个字符，可用字符为 `[A-Za-z0-9._-]`。同一用户对同一模型、同一父版使用同一键重试时，规范化后的改动相同就返回已保存的报告，改动不同则返回 HTTP 409。重试仍受现有权限和限流约束。旧客户端省略此头时，每次成功提交仍会创建一个版本。
+
+任务顶部的「导出 → Markdown 报告」汇总各模型的最新报告。要保留历史版，在该模型的「版本历史」中选择一版，点击「导出所选版本 Markdown」。该文件只含所选模型，概览分数和正文都取自所选版。
+
+例如，两次修订都基于 v1，导出其中的 v2 时可以看到 `采用版本：v2 · 导出时最新版本：v3 · 来源：人工修订 · 基于版本：v1`。版本号只在同一模型内比较。缺少记录的字段显示“未知”，离线演示也遵循这一规则。版本标注仅包含版本号和来源类别。
+
+早期数据库迁移为既有报告填入了默认版本 v1 和来源「AI 生成」。导出反映数据库保存的值，这些默认值无法证实迁移前的来源。
 
 ### 协作与共享
 - 👥 **协作者机制**：任务 Owner 可邀请协作者，支持 `EDITOR`（可编辑/生成报告）和 `VIEWER`（只读）两种角色；协作者可自行退出
@@ -60,11 +108,11 @@ AI 驱动的多模型对比评估工具。上传任务要求和多个模型的�
 - **文件存储**: Vercel Blob（生产）/ 本地文件系统（开发）
 - **部署**: Vercel + Neon + Vercel Blob
 
-## 快速开始
+## 完整工作台快速开始
 
 ### 1. 环境变量
 
-复制 `.env.example` 为 `.env.local` 并填写。关键变量：
+复制 `.env.example` 为 `.env.local` 并填写。首次本地安装请使用专用的空 PostgreSQL 数据库。确认两个连接串指向同一数据库和 schema，并在没有同名环境变量覆盖这些设置的终端里操作。
 
 | 变量 | 必填 | 说明 |
 |------|------|------|
@@ -73,28 +121,44 @@ AI 驱动的多模型对比评估工具。上传任务要求和多个模型的�
 | `SESSION_SECRET` | ✅ | iron-session 密钥（≥32 字符随机串） |
 | `ENCRYPTION_KEY` | ✅ | 用户 API Key 的 AES-256 密钥，推荐 64 位十六进制。可用 `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` 生成 |
 | `BLOB_READ_WRITE_TOKEN` | 可选 | Vercel Blob 令牌；未配置时使用本地 `.local-artifacts/` 存储 |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | ✅ | 初始化管理员账号（首次 `pnpm init:admin` 使用） |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | ✅ | 填写自选的初始管理员用户名和密码，供第 4 步使用 |
 
 ### 2. 安装依赖
 
+以下命令使用 Node.js 22.18+ 的 22.x 和 pnpm 9.15.9。首次安装会生成 Prisma Client，缺少本平台的原生引擎时 Prisma 会尝试下载。离线安装所需的两份缓存见[发布预检](docs/report-rollout.md)。
+
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 ```
 
 ### 3. 初始化数据库
 
+在仓库根目录执行以下命令。`--env-file` 加载第 1 步的文件，`FORCE_MIGRATE=1` 启用本地迁移。
+
 ```bash
-pnpm db:generate   # 生成 Prisma Client
-pnpm db:migrate:dev    # 开发环境创建并应用迁移
-# 生产发布使用 pnpm db:migrate:deploy（需预先核对目标数据库）
-# 或在首次快速本地验证时使用 pnpm db:push（不生成迁移历史）
+pnpm db:generate
+FORCE_MIGRATE=1 node --env-file=.env.local scripts/migrate-if-production.js
 ```
+
+当前版本在空 schema 上建表并登记 13 份迁移。再次运行时，这 13 条记录保持原样。如果环境已注入两个连接串，可以直接用 `pnpm db:setup`。手动发布使用 `pnpm db:deploy-prod`。旧说明中的 `pnpm db:migrate:deploy` 在本版也转到同一入口。
+
+发布入口使用仓库的 `prisma/schema.prisma`。PostgreSQL 的目标 schema 由连接串选择。传入自定义 Prisma 文件的 `--schema` 会在访问数据库前被拒绝。
+
+第一份历史迁移假定 `User` 已存在。直接用 Prisma 重放迁移可能在创建外键时报 P3018，单用 `db:push` 建表则会留下缺少迁移历史的库。遇到这些情况，请先保留报错和原库。[误跑迁移后的恢复](docs/report-rollout.md#误跑迁移后的恢复)
+
+升级已有实例时，先暂停写入并完成[旧写入者交接检查](docs/report-rollout.md#旧写入者交接检查)，验证备份可以还原，再应用 `20261119000000_add_report_revision_submission` 迁移并启动新版应用。迁移只新增三列的 `ReportRevisionSubmission` 表，分别存放用户、模型、父版和键的组合摘要，规范化改动的摘要，以及对应的报告 ID。旧报告无需回填。新旧实例并存时，旧实例仍会忽略 `Idempotency-Key`。首次提交或重试只要由旧实例处理，就可能多出一个版本。
 
 ### 4. 创建管理员
 
+在本地 `.env.local` 中填写 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD`，然后在仓库根目录运行以下命令。两个值都必须由调用方提供。用户名最多 64 个字符，首尾不能有空白。密码最多 72 个 UTF-8 字节，不能全为空白。如果密码含首尾空格，请在文件中用引号包住值，登录时保留这些空格。
+
 ```bash
-pnpm init:admin
+node --env-file=.env.local --import tsx scripts/init-admin.ts
 ```
+
+首次成功会创建管理员。用同一用户名重跑时，若已有管理员，命令成功退出并保留原密码。若已有普通用户，命令失败，该用户保留原角色和密码。
+
+如果调用环境已注入数据库连接和上述两项设置，可以运行 `pnpm --silent init:admin`。`--silent` 关闭 pnpm 对命令及其参数的回显，初始化脚本仍会显示结果。账号和密码仅通过环境变量传入。
 
 ### 5. 启动开发服务器
 
@@ -104,6 +168,16 @@ pnpm dev
 
 打开 http://localhost:3000 ，用管理员账号登录。
 
+要在本机重启时自动接管未完成的评分，可使用单实例启动入口。为这份测试数据库选择一个持久队列目录，重启时使用相同的数据库配置和目录。本机需有 Python 3 和支持 `flock` 的本地文件系统。
+
+```sh
+WORKFLOW_LOCAL_DATA_DIR="$PWD/../model-eval-local-queue" pnpm dev:recover
+```
+
+此入口只监听 `127.0.0.1`。两个 Workflow 回调路由都就绪后，它会扫描该目录内的活跃运行。[启动状态、所有权和复跑方法](docs/worker-replay.md#单实例本地启动)
+
+扫描返回后，单个任务仍可能停在「后台分析中」。遇到回调断连或 HTTP 503 时，可按运行 ID 核对进度、判定是否需要重启，并检查原报告版本。[单个任务的诊断与恢复](docs/worker-replay.md#启动扫描后核对单个任务)
+
 ### 6. 运行测试
 
 ```bash
@@ -112,11 +186,61 @@ pnpm test
 
 项目使用 Node 原生 `node:test` 运行器（`tsx` 直接跑 TS），无需 Jest/Vitest。新增测试放在 `src/lib/*.test.ts`。
 
+#### PostgreSQL 服务端工具
+
+要在真实数据库中验收管理员初始化或人工修订，先安装项目依赖，并指定本机 PostgreSQL 服务端工具目录（含 `initdb` 和 `pg_ctl`）。下面的命令适用于 macOS 和 Linux。脚本使用临时数据库和合成数据，退出时关闭并清理数据库。
+
+```bash
+PG_BIN="${PG_BIN:-$(pg_config --bindir)}"
+node scripts/test-init-admin.cjs "$PG_BIN"
+node --import tsx scripts/test-report-revisions.cjs "$PG_BIN"
+node scripts/test-report-revision-migration.cjs "$PG_BIN"
+```
+
+验收会触发一次并发版本号冲突以验证重试，也会检查持续冲突返回 409。Prisma 会记录这些预期错误，最终输出 `Passed` 并以状态码 0 退出表示通过。
+
+迁移测试使用本地 Git 历史中的 `3c7628d` 建立旧表，写入合成的 v1、v2 后执行增量 SQL，核对两版完整记录及父子关系，并验证新表的唯一性和级联删除。
+
+Apple Silicon Mac 如未安装 PostgreSQL，也可在临时目录取得此回归已验证的 18.6 二进制。
+
+```bash
+pg_tools=$(mktemp -d)
+npm pack --ignore-scripts --pack-destination "$pg_tools" @embedded-postgres/darwin-arm64@18.6.0-beta.19
+tar -xzf "$pg_tools/embedded-postgres-darwin-arm64-18.6.0-beta.19.tgz" -C "$pg_tools"
+export PG_BIN="$pg_tools/package/native/bin"
+"$PG_BIN/postgres" --version
+```
+
+#### 报告版本历史的浏览器验收
+
+在干净克隆中，用 Node.js 22、pnpm 9.15.9 和上面的 PostgreSQL 服务端工具运行以下命令。首次安装浏览器需要联网。验收脚本在 localhost 启动生产构建，为合成账号创建临时数据库和独立浏览器会话。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm exec playwright-core install --no-shell chromium
+export CHROMIUM_EXECUTABLE="${CHROMIUM_EXECUTABLE:-$(node -p "require('playwright-core').chromium.executablePath()")}"
+pnpm build
+PG_BIN="${PG_BIN:-$(pg_config --bindir)}"
+node --import tsx scripts/test-report-revision-ui.cjs "$PG_BIN"
+```
+
+如果使用上面的 Apple Silicon 临时工具包，请把 `PG_BIN` 设为 `"$pg_tools/package/native/bin"`。如已有匹配的可信 Chrome for Testing 158.0.8127.18，可设置 `CHROMIUM_EXECUTABLE` 为其可执行文件的绝对路径，并跳过浏览器安装步骤。
+
+验收脚本从 v1 只改质量评语，等数据库写入 v2 后中断浏览器响应。弹窗提示「保存结果未确认。可以保留当前内容，原样重试。」再次点击保存返回同一条 v2，数据库仍只有 v1、v2。
+
+重新打开 v1 主动提交相同评语会得到 v3。基于 v3 提交另一条评语，等 v4 写入后再次中断响应，在弹窗内改稿并保存会得到 v5，原稿仍保存在 v4。脚本也核对取消、无效输入、双击保存和历史下载。选中 v1、最新版为 v2 时，下载的 Markdown 标明 `采用版本：v1 · 导出时最新版本：v2`，正文保留初版评语。
+
+要保留合成任务页面截图，传入第二个参数指定输出目录，脚本会在其中新建本次运行的子目录。
+
+```bash
+node --import tsx scripts/test-report-revision-ui.cjs "$PG_BIN" /tmp/model-eval-ui-screenshots
+```
+
 ### 7. 代码检查 & 构建
 
 ```bash
 pnpm lint     # ESLint
-pnpm build    # Next.js 生产构建（会自动在 VERCEL_ENV=production 时跑 prisma migrate deploy）
+pnpm build    # 普通本地构建默认跳过数据库迁移
 ```
 
 ## 部署到 Vercel
@@ -126,14 +250,10 @@ pnpm build    # Next.js 生产构建（会自动在 VERCEL_ENV=production 时跑
 1. Fork 本仓库
 2. 在 Vercel 中导入项目
 3. 添加环境变量（见上表）
-4. 数据库：在 Neon 创建数据库，把 pooled 连接串填到 `DATABASE_URL`，直连串填到 `DIRECT_URL`
+4. 将同一数据库和 schema 的 pooled 连接串填到 `DATABASE_URL`，直连串填到 `DIRECT_URL`。升级已有实例前，先完成[发布预检查](docs/report-rollout.md)。
 5. 文件上传（可选）：在 Vercel 控制台开启 Blob 存储，平台会自动注入 `BLOB_READ_WRITE_TOKEN`
-6. 首次部署完成后，在本地或 Vercel 控制台执行管理员初始化：
-   ```bash
-   vercel env pull .env.production
-   pnpm init:admin
-   ```
-7. 后续 push 到 main 时 `next build` 会通过 `scripts/migrate-if-production.js` 自动执行 `prisma migrate deploy`，无需手动跑迁移。
+6. 将构建命令设为 `pnpm build`。当 `VERCEL_ENV=production` 时，该脚本在 Next.js 构建前运行仓库的数据库初始化或增量迁移流程。
+7. 首次部署完成后，确认目标数据库，向进程注入数据库连接、`ADMIN_USERNAME` 和 `ADMIN_PASSWORD`，然后执行 `pnpm --silent init:admin`。首次创建与同名账号的处理见上文「创建管理员」。
 
 ## 配置 AI 接口
 

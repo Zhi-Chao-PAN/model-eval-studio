@@ -1,6 +1,7 @@
 'use client'
 
-import type { TaskView } from '@/lib/task-types'
+import type { ArtifactView, TaskView } from '@/lib/task-types'
+import Link from 'next/link'
 import { errorMessage } from '@/lib/api-error'
 import { useEffect, useRef, useState } from 'react'
 import {
@@ -23,12 +24,13 @@ import { ArtifactEvidenceChainPanel } from '@/components/tasks/ArtifactEvidenceC
 
 interface Props {
   task: TaskView
+  onSaved: (modelId: string, artifacts: ArtifactView[]) => void
   onRefresh: () => void
   onNext?: () => void
   onPrev?: () => void
 }
 
-export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props) {
+export default function StepArtifact({ task, onSaved, onRefresh, onNext, onPrev }: Props) {
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
   const [textContent, setTextContent] = useState('')
   const [uploadingModelId, setUploadingModelId] = useState<string | null>(null)
@@ -36,6 +38,7 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
   const [addingText, setAddingText] = useState(false)
   const [newModelCode, setNewModelCode] = useState('')
   const [addingModel, setAddingModel] = useState(false)
+  const [hasAiConfig, setHasAiConfig] = useState<boolean | null>(null)
   const [note, setNote] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
   const [confirmAction, setConfirmAction] = useState<{
     title: string
@@ -93,6 +96,18 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
     }
   }
 
+  async function afterSave(modelId: string, files: ArtifactView[], configured: unknown, notice: string) {
+    if (files.length) onSaved(modelId, files)
+    else onRefresh()
+    setHasAiConfig(typeof configured === 'boolean' ? configured : null)
+    if (configured !== true) {
+      showNote('ok', notice + '，可继续人工评审。')
+      return
+    }
+    showNote('ok', notice + '，正在提交 AI 预分析。')
+    await analyzeModelArtifacts(modelId, { automatic: true })
+  }
+
   async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>, modelId: string) {
     const input = e.currentTarget
     const files = Array.from(input.files || [])
@@ -111,8 +126,7 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
         showNote('err', '上传失败: ' + (data.error || '未知错误'))
         return
       }
-      showNote('ok', `已上传 ${files.length} 个产物文件，正在自动提交预分析`)
-      await analyzeModelArtifacts(modelId, { automatic: true })
+      await afterSave(modelId, data.artifacts ?? [], data.hasAiConfig, `已保存 ${files.length} 个产物文件`)
     } catch {
       showNote('err', '上传失败：网络异常，请稍后重试')
     } finally {
@@ -138,8 +152,7 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
       }
       setTextContent('')
       setSelectedModel(null)
-      showNote('ok', '文本产物已添加，正在自动提交预分析')
-      await analyzeModelArtifacts(selectedModel, { automatic: true })
+      await afterSave(selectedModel, data.artifact ? [data.artifact] : [], data.hasAiConfig, '文本原答已保存')
     } catch {
       showNote('err', '添加文本失败：网络异常，请稍后重试')
     } finally {
@@ -187,9 +200,10 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
         const rawError = (data.error || '未知错误').toString()
         const message = clampAnalysisError(rawError)
         setAnalysisErrors(prev => ({ ...prev, [modelId]: message }))
-        showNote('err', (options.automatic ? '自动预分析失败: ' : '预分析失败: ') + message)
+        showNote('err', '产物已保存，可继续人工评审。预分析失败：' + message)
         return
       }
+      setHasAiConfig(true)
       // 成功提交后，清除该模型旧的失败提示，让"分析中"状态自然接管
       setAnalysisErrors(prev => {
         if (!(modelId in prev)) return prev
@@ -209,7 +223,7 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
     } catch (err) {
       const message = clampAnalysisError(errorMessage(err) || '网络异常，请稍后重试')
       setAnalysisErrors(prev => ({ ...prev, [modelId]: message }))
-      showNote('err', (options.automatic ? '自动预分析' : '预分析') + '失败：' + message)
+      showNote('err', '产物已保存，可继续人工评审。预分析失败：' + message)
     } finally {
       setStartingModelId(null)
     }
@@ -304,7 +318,6 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
           <h2 className="display text-xl sm:text-2xl tracking-tight">产物提交</h2>
           <p className="text-sm text-gray-400 mt-1 max-w-2xl">
             为每个待测模型上传最终产物（ZIP 源码包、输出文档等），或直接粘贴文本输出。
-            系统会自动解析文件内容（约 1–3 分钟），作为 AI 撰写评估报告「交付效率 / 产物质量 / 综合评价」模块的核心依据。
             <span className="block mt-1 text-cyan-200/80">
               报告中的「产物效果反馈」模块需要测试者本地验收后的截图支撑，可在下方模型卡片右侧的「产物效果截图」区域上传。
             </span>
@@ -317,7 +330,9 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
         <Lightbulb className="h-4 w-4 text-amber-400 flex-shrink-0 mt-0.5" />
         <div className="text-[12px] text-gray-400 leading-relaxed">
           <span className="text-gray-300 font-medium">操作指引：</span>
-          为每个模型上传产物文件（支持 ZIP、代码文件、文本、Markdown 等），或直接粘贴模型的文本输出。所有模型产物添加完成后，点击「AI 分析产物」等待分析完成。分析完成后即可生成最终评估报告。
+          {hasAiConfig === false
+            ? <>当前账号未配置 AI，产物可直接用于人工评审。如需预分析，可前往<Link href="/settings" className="text-cyan-300 underline">设置</Link>配置 AI。</>
+            : '产物保存后即可进入评估报告，人工录入评分和依据。已配置 AI 时，保存产物会自动提交预分析。'}
           <span className="block mt-1.5 text-cyan-200/80">
             注意：这里的「产物文件」与「产物效果截图」是两件事 —— 前者是模型生成的原始文件，后者是测试者把产物下载到本地、实际打开或运行后拍摄的真实截图，仅后者会作为「产物效果反馈」模块的证据。
           </span>
@@ -409,7 +424,7 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
                         <Loader2 className="h-3 w-3 animate-spin" /> 分析中
                       </Badge>
                     )}
-                    {!isAnalyzing && isPendingAnalysis && (
+                    {hasAiConfig !== false && isPendingAnalysis && (
                       <Badge variant="muted" className="text-[10px]">待分析</Badge>
                     )}
                     {hasFreshAnalysis && (
@@ -424,27 +439,23 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
                   </div>
                   <div className="flex items-center gap-1.5">
                     <Button
-                      variant={hasFreshAnalysis ? 'secondary' : 'primary'}
+                      variant={hasFreshAnalysis || hasAiConfig === false ? 'secondary' : 'primary'}
                       size="sm"
                       onClick={() => analyzeModelArtifacts(model.id)}
-                       loading={startingModelId === model.id}
-                       loadingText="正在提交..."
-                       disabled={artifactCount === 0 || isUploading || isAnalyzing}
+                      loading={startingModelId === model.id}
+                      loadingText="正在提交..."
+                      disabled={artifactCount === 0 || isUploading || isAnalyzing}
                     >
                       <Sparkles className="h-3 w-3" />
                       {isAnalyzing
                         ? '后台分析中'
                         : artifactCount === 0
                           ? '请先上传产物'
-                          : hasFailedRun
-                            ? '重新分析'
-                            : hasFreshAnalysis
+                          : hasAiConfig === false
+                            ? '配置后开始分析'
+                            : hasFailedRun || hasFreshAnalysis || hasStaleAnalysis
                               ? '重新分析'
-                              : isPendingAnalysis
-                                ? '开始产物分析'
-                                : hasStaleAnalysis
-                                  ? '重新分析'
-                                  : '开始产物分析'}
+                              : '开始产物分析'}
                     </Button>
                     <Button variant="subtle" size="sm" onClick={() => setSelectedModel(model.id)} title="如果模型输出是纯文本（如代码、Markdown），可直接粘贴而无需打包成文件">
                       <Plus className="h-3 w-3" /> 粘贴文本
@@ -518,7 +529,7 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
                     <p>尚未上传该模型的产物</p>
                     <p className="text-gray-400 px-3">
                       点击「上传文件」选择 ZIP / 代码 / 文档 / 图片，或「粘贴文本」直接粘贴模型输出内容，
-                      上传后会自动开始产物预分析。
+                      保存后即可在评估报告中下载原答。
                     </p>
                   </div>
                 )}
@@ -548,7 +559,6 @@ export default function StepArtifact({ task, onRefresh, onNext, onPrev }: Props)
               ← 返回截图分析
             </Button>
           )}
-          <span className="text-xs text-gray-500">提示：为所有模型上传产物后，点击「AI 分析产物」等待分析完成</span>
           <div className="flex-1" />
           {onNext && models.length > 0 && (
             <Button onClick={onNext}>

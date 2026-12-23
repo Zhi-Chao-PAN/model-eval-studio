@@ -126,7 +126,7 @@
 - 平台：Vercel
 - 数据库：Neon PostgreSQL
 - 文件存储：Vercel Blob（生产）/ 本地文件系统（开发，`.local-artifacts/`）
-- 构建时自动执行 `prisma migrate deploy`（见 `scripts/migrate-if-production.js`），部署后首次需手动 `pnpm init:admin` 初始化管理员
+- `pnpm build` 在 `VERCEL_ENV=production` 时初始化空 schema 或应用增量迁移。显式发布入口为 `pnpm db:deploy-prod`。[发布预检与迁移恢复](report-rollout.md)
 
 ## 数据模型
 
@@ -245,10 +245,10 @@
 ### Vercel 部署步骤
 1. 连接 GitHub 仓库
 2. 配置环境变量（见上表）
-3. 配置 Build Command: `pnpm build`（会自动在 production 环境跑 `prisma migrate deploy`）
+3. 构建命令使用 `pnpm build`，由仓库的迁移脚本检查目标 schema
 4. 配置 Install Command: `pnpm install`
 5. 添加 Neon Postgres 集成
-6. 首次部署后执行 `pnpm init:admin` 创建管理员账号
+6. 首次部署后，向进程注入目标数据库连接及非空的 `ADMIN_USERNAME`、`ADMIN_PASSWORD`，执行 `pnpm --silent init:admin`。同名管理员重跑成功并保留原密码。同名普通用户会使初始化失败，其角色和密码保持原值。
 7. （可选）开启 Vercel Blob 存储以支持原始文件上传
 
 ## 后续规划

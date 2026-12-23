@@ -4,6 +4,7 @@ import { hasStoredArtifactFile, readArtifactFile } from '@/lib/artifact-storage'
 import { getTaskAccess, requireAccess } from '@/lib/task-access'
 import { safeServerError } from '@/lib/api-error'
 import { consumeRateLimit, rateLimitResponse } from '@/lib/rate-limit'
+import { contentDisposition } from '@/lib/download-filename'
 import { isValidCuid } from '@/lib/utils'
 
 export const runtime = 'nodejs'
@@ -19,17 +20,6 @@ const DANGEROUS_INLINE_MIME_PREFIXES = [
   'application/xml',
   'text/xml',
 ]
-
-function safeAsciiFilename(name: string): string {
-  return name
-    .replace(/[^\x20-\x7E]+/g, '_')
-    .replace(/["\\]/g, '_')
-    .slice(0, 120) || 'artifact'
-}
-
-function contentDisposition(name: string): string {
-  return `attachment; filename="${safeAsciiFilename(name)}"; filename*=UTF-8''${encodeURIComponent(name)}`
-}
 
 /**
  * Harden declared MIME type for download responses.

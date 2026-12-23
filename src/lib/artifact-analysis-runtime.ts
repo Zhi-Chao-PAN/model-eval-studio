@@ -28,7 +28,7 @@ import {
   type ArtifactEvidence,
 } from '@/lib/artifact-evidence-chain'
 import { runSafeArtifactAutoRunner } from '@/lib/artifact-auto-runner'
-import { generateReportForModel } from '@/lib/report-generation'
+import { completeScoredTask, generateInitialReportForModel } from '@/lib/report-generation'
 
 export const ARTIFACT_ANALYSIS_RUN_STATUS = {
   QUEUED: 'QUEUED',
@@ -696,11 +696,8 @@ export async function finalizeArtifactAnalysis(
     prisma.artifactAnalysisRun.update({
       where: { id: input.runId },
       data: {
-        status: ARTIFACT_ANALYSIS_RUN_STATUS.COMPLETED,
-        currentPhase: 'complete',
         verificationEvidenceSignature: currentEvidenceSignature,
         filesAnalysis,
-        completedAt: new Date(),
       },
     }),
   ])
@@ -712,21 +709,35 @@ export async function finalizeArtifactAnalysis(
     detail: '产物内容分析结论已保存。生成评估报告时会优先复用本次结果；产物效果反馈仍以测试人员上传的本地验收截图为准。',
   })
 
+  const modelWithReports = await prisma.taskModel.findUnique({
+    where: { id: context.id },
+    include: {
+      reports: { take: 1, orderBy: { version: 'desc' }, select: { version: true, source: true } },
+      artifacts: true,
+      task: true,
+    },
+  })
+  const existing = modelWithReports?.reports[0]
+  if (existing) {
+    const last = await prisma.artifactAnalysisEvent.findFirst({
+      where: { runId: input.runId, phase: 'auto_report' }, orderBy: { sequence: 'desc' }, select: { status: true },
+    })
+    if (last?.status === ARTIFACT_ANALYSIS_EVENT_STATUS.STARTED) {
+      // A previous worker could commit an AI v1 before updating task status.
+      if (existing.source === 'AI_GENERATED' && existing.version === 1) await completeScoredTask(input.taskId)
+      await appendArtifactAnalysisEvent({
+        runId: input.runId, phase: 'auto_report', status: ARTIFACT_ANALYSIS_EVENT_STATUS.COMPLETED,
+        label: '恢复时已找到报告，保留原评分',
+        detail: '报告已保存，本次恢复没有重新生成。',
+        metadata: { outcome: 'preserved_on_recovery' },
+      })
+    }
+  }
+
   // 自动触发报告生成：产物效果反馈需要截图，其余模块可先基于产物分析生成。
   try {
-    const [modelWithReports, aiConfig] = await Promise.all([
-      prisma.taskModel.findUnique({
-        where: { id: context.id },
-        include: {
-          reports: { take: 1, orderBy: { createdAt: 'desc' } },
-          artifacts: true,
-          task: { include: { models: false } },
-        },
-      }),
-      getUserAiConfig(input.userId),
-    ])
-
-    if (modelWithReports && aiConfig && modelWithReports.reports.length === 0) {
+    const aiConfig = modelWithReports && !existing ? await getUserAiConfig(input.userId) : null
+    if (modelWithReports && aiConfig) {
       const hasAuthenticEvidence = parseVerificationEvidence(modelWithReports.verificationScreenshotUrls)
         .some(isAuthenticVerificationEvidence)
       await appendArtifactAnalysisEvent({
@@ -742,7 +753,7 @@ export async function finalizeArtifactAnalysis(
 
       try {
         const task = modelWithReports.task
-        const result = await generateReportForModel({
+        const result = await generateInitialReportForModel({
           task,
           model: modelWithReports,
           aiConfig,
@@ -752,16 +763,19 @@ export async function finalizeArtifactAnalysis(
           runId: input.runId,
           phase: 'auto_report',
           status: ARTIFACT_ANALYSIS_EVENT_STATUS.COMPLETED,
-          label: '评估报告已自动生成',
-          detail: `报告已生成，综合评分 ${result.report.overallScore}/10。`,
-          metadata: { hasVerificationEvidence: hasAuthenticEvidence },
+          label: result ? '评估报告已自动生成' : '已保留现有报告，跳过自动首评',
+          detail: result
+            ? `报告已生成，综合评分 ${result.report.overallScore}/10。`
+            : '等待 AI 返回期间已有首评保存。',
+          metadata: { hasVerificationEvidence: hasAuthenticEvidence, outcome: result ? 'created' : 'skipped_existing_report' },
         })
-
-        console.info('[auto-report] report generated', {
-          modelCode: modelWithReports.modelCode,
-          overallScore: result.report.overallScore,
-          hasVerificationEvidence: hasAuthenticEvidence,
-        })
+        if (result) {
+          console.info('[auto-report] report generated', {
+            modelCode: modelWithReports.modelCode,
+            overallScore: result.report.overallScore,
+            hasVerificationEvidence: hasAuthenticEvidence,
+          })
+        }
       } catch (reportErr) {
         const sanitized = sanitizeAiError(reportErr)
         await appendArtifactAnalysisEvent({
@@ -784,6 +798,12 @@ export async function finalizeArtifactAnalysis(
     console.warn('[auto-report] trigger failed:', autoReportErr instanceof Error ? autoReportErr.message : String(autoReportErr))
   }
 
+  // The page polls and duplicate submissions reuse this run while it is active.
+  // Publish the terminal state after the optional report has settled.
+  await prisma.artifactAnalysisRun.update({
+    where: { id: input.runId },
+    data: { status: ARTIFACT_ANALYSIS_RUN_STATUS.COMPLETED, currentPhase: 'complete', completedAt: new Date() },
+  })
   return { rerun: false }
 }
 

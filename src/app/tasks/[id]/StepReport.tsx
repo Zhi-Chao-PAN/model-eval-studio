@@ -1,14 +1,16 @@
 'use client'
 
 import type { TaskView } from '@/lib/task-types'
+import type { ReportTextLike } from '@/lib/report-parser'
 import { selectReportForView } from '@/lib/report-selection'
+import { formatReportSource, formatReportVersion } from '@/lib/markdown-export'
 import { useAsyncResource } from '@/hooks/use-async-resource'
 import { errorMessage } from '@/lib/api-error'
 import { useEffect, useMemo, useCallback, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
   AlertTriangle, Activity, Award, Check, ChevronDown, ChevronUp, Copy,
-  FileCheck2, ListChecks, Pencil, History, Home,
+  Download, FileCheck2, ListChecks, Pencil, History, Home,
   RefreshCw, Send, ShieldCheck, Sparkles, Star, Zap,
   Clock, Edit3, X, Lightbulb,
 } from 'lucide-react'
@@ -17,8 +19,9 @@ import { Input, Textarea, Label } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { WorkingStatus } from '@/components/working-status'
 import { VerificationEvidencePanel } from '@/components/tasks/VerificationEvidencePanel'
-import { cn } from '@/lib/utils'
+import { cn, isValidCuid } from '@/lib/utils'
 import { isAuthenticVerificationEvidence, parseVerificationEvidence } from '@/lib/verification-evidence'
+import { CodingReviewFields, matchesCodingReceipt, readCodingDraft, type TaskCodingDraft } from './CodingReviewFields'
 
 interface ReportVersion {
   id: string
@@ -44,6 +47,7 @@ interface ReportDetail extends ReportVersion {
   trajectoryAnalysis: string | null
   generationSnapshot?: unknown
   generationConfig?: unknown
+  codingReviewSummary: { suggestedOverall: number; overrideReason: string | null } | null
 }
 
 interface Props {
@@ -113,6 +117,11 @@ const ACCENT_MAP: Record<string, { text: string; bg: string; ring: string }> = {
   emerald: { text: 'text-emerald-300', bg: 'bg-emerald-500/10', ring: 'ring-emerald-500/30' },
 }
 
+const emptyReportForm = {
+  overallScore: '', overallComment: '', efficiencyScore: '', efficiencyComment: '',
+  qualityScore: '', qualityComment: '', productFeedback: '', trajectoryAnalysis: '', editNote: '',
+}
+
 function tierClass(score: number): 'green' | 'amber' | 'red' | 'muted' {
   if (!score) return 'muted'
   if (score >= 8) return 'green'
@@ -157,19 +166,29 @@ export default function StepReport({ task, onRefresh }: Props) {
   const [reviseFormError, setReviseFormError] = useState<string | null>(null)
 
   // 人工修订相关
-  const [reviseOpen, setReviseOpen] = useState(false)
-  const [reviseForm, setReviseForm] = useState({
-    overallScore: '',
-    overallComment: '',
-    efficiencyScore: '',
-    efficiencyComment: '',
-    qualityScore: '',
-    qualityComment: '',
-    productFeedback: '',
-    trajectoryAnalysis: '',
-    editNote: '',
-  })
+  const [editorMode, setEditorMode] = useState<'initial' | 'revision' | null>(null)
+  const reviseOpen = editorMode !== null
+  const reviseDialog = useRef<HTMLDialogElement>(null)
+  const revisionDraft = useRef<{
+    url: string
+    parent: ReportTextLike | null
+    attempt?: { body: string; key: string }
+  } | null>(null)
+  const [editorContext, setEditorContext] = useState<{
+    independentCodingReview: boolean
+    parentScore?: number
+    parentReview: ReportDetail['codingReviewSummary']
+  } | null>(null)
+  const [codingDraft, setCodingDraft] = useState<TaskCodingDraft | null>(null)
+  const [overrideReason, setOverrideReason] = useState('')
+  const [savedWithoutReceipt, setSavedWithoutReceipt] = useState(false)
+  const [reviseForm, setReviseForm] = useState(emptyReportForm)
   const [reviseSaving, setReviseSaving] = useState(false)
+  const codingInput = readCodingDraft(codingDraft)
+  const suggestedOverall = codingInput?.result.suggestedOverall ?? editorContext?.parentReview?.suggestedOverall
+  const enteredOverall = reviseForm.overallScore.trim() ? Number(reviseForm.overallScore) : null
+  const needsOverrideReason = suggestedOverall != null && enteredOverall != null && enteredOverall !== suggestedOverall
+    && (codingDraft !== null || enteredOverall !== editorContext?.parentScore)
 
   const models = useMemo(() => task.models || [], [task.models])
   const currentModelId = selectedModelId ?? models[0]?.id ?? null
@@ -178,12 +197,16 @@ export default function StepReport({ task, onRefresh }: Props) {
     Object.values(abortRefs.current).forEach(ctrl => ctrl.abort())
   }, [])
 
-  // Lock body scroll when revise modal is open
   useEffect(() => {
-    if (!reviseOpen) return
+    const dialog = reviseDialog.current
+    if (!reviseOpen || !dialog) return
+    dialog.showModal()
     const prev = document.body.style.overflow
     document.body.style.overflow = 'hidden'
-    return () => { document.body.style.overflow = prev }
+    return () => {
+      dialog.close()
+      document.body.style.overflow = prev
+    }
   }, [reviseOpen])
 
   const selectedModel = models.find((model) => model.id === currentModelId)
@@ -228,7 +251,10 @@ export default function StepReport({ task, onRefresh }: Props) {
 
   // 查看的报告：如果选了历史版本就显示历史的，否则显示最新的
   const viewedReport = selectReportForView(selectedReportId, latestReport, selectedReportDetail)
-  const isViewingHistorical = Boolean(selectedReportId) && latestReport && selectedReportId !== latestReport.id
+  // The saved detail can arrive before the refreshed task or version list.
+  const latestListed = reportVersions[0] ?? latestReport
+  const newestKnown = viewedReport && latestListed && viewedReport.version > latestListed.version
+    ? viewedReport : latestListed
 
   const SECTION_DEFS: Array<Omit<ReportSection, 'score' | 'content'>> = [
     { key: 'product',     title: '产物效果反馈',     icon: Sparkles,    accent: 'cyan' },
@@ -246,25 +272,44 @@ export default function StepReport({ task, onRefresh }: Props) {
     { ...SECTION_DEFS[4], content: viewedReport.trajectoryAnalysis || (selectedModel?.processText ? selectedModel.processText : '未提供轨迹截图。') },
   ] : []
 
-  function openRevise() {
-    if (!viewedReport) return
-    setReviseFormError(null)
-    setReviseForm({
-      overallScore: String(viewedReport.overallScore),
-      overallComment: viewedReport.overallComment || '',
-      efficiencyScore: String(viewedReport.efficiencyScore),
-      efficiencyComment: viewedReport.efficiencyComment || '',
-      qualityScore: String(viewedReport.qualityScore),
-      qualityComment: viewedReport.qualityComment || '',
-      productFeedback: viewedReport.productFeedback || '',
-      trajectoryAnalysis: viewedReport.trajectoryAnalysis || '',
-      editNote: '',
+  function openReportEditor(mode: 'initial' | 'revision') {
+    if (!currentModelId || !task.canEditReports) return
+    if ((mode === 'revision' && selectedReportDetail?.id !== selectedReportId) || (mode === 'initial' && latestReport)) return
+    const parent = mode === 'revision' ? selectedReportDetail ?? null : null
+    const modelUrl = `/api/tasks/${task.id}/models/${currentModelId}`
+    // A background refresh may advance the latest report while this dialog is open.
+    revisionDraft.current = {
+      url: parent ? `${modelUrl}/reports/${parent.id}` : `${modelUrl}/report`,
+      parent,
+    }
+    setEditorContext({
+      independentCodingReview: parent?.source === 'AI_GENERATED' && parent.version === 1 && parent.parentReportId === null,
+      parentScore: parent?.overallScore,
+      parentReview: parent?.codingReviewSummary ?? null,
     })
-    setReviseOpen(true)
+    setCodingDraft(null)
+    setOverrideReason('')
+    setSavedWithoutReceipt(false)
+    setReviseFormError(null)
+    setReviseForm(parent ? {
+      overallScore: String(parent.overallScore),
+      overallComment: parent.overallComment || '',
+      efficiencyScore: String(parent.efficiencyScore),
+      efficiencyComment: parent.efficiencyComment || '',
+      qualityScore: String(parent.qualityScore),
+      qualityComment: parent.qualityComment || '',
+      productFeedback: parent.productFeedback || '',
+      trajectoryAnalysis: parent.trajectoryAnalysis || '',
+      editNote: '',
+    } : emptyReportForm)
+    setEditorMode(mode)
   }
 
   async function submitRevise() {
-    if (!currentModelId || !selectedReportId || !viewedReport) return
+    const draft = revisionDraft.current
+    if (!draft || reviseSaving || savedWithoutReceipt) return
+    const parent = draft.parent
+    const unconfirmed = '保存结果未确认。可以保留当前内容，原样重试。'
     // 前端校验评分范围
     const overallScore = Number(reviseForm.overallScore)
     const efficiencyScore = Number(reviseForm.efficiencyScore)
@@ -284,66 +329,99 @@ export default function StepReport({ task, onRefresh }: Props) {
       setReviseFormError(errs.join('；'))
       return
     }
+    if (!parent && [reviseForm.overallComment, reviseForm.efficiencyComment, reviseForm.qualityComment].some(text => !text.trim())) {
+      setReviseFormError('请为综合、效率和质量三项评分填写依据。')
+      return
+    }
     setReviseFormError(null)
-    setReviseSaving(true)
     try {
-      const body: Record<string, unknown> = {
-        editNote: reviseForm.editNote || null,
+      const body: Record<string, unknown> = {}
+      if (needsOverrideReason && !overrideReason.trim()) {
+        setReviseFormError('正式综合分与建议分不同，请填写综合分调整理由。')
+        return
       }
-      if (reviseForm.productFeedback !== (viewedReport?.productFeedback || '')) {
-        body.productFeedback = reviseForm.productFeedback
+      if (codingDraft) {
+        if (!codingInput) {
+          setReviseFormError('请填写三个维度范围内的整数分，并为每项封顶条件明确选择是或否。')
+          return
+        }
+        body.codingReview = {
+          points: codingInput.points, conditions: codingInput.conditions,
+          expectedPrompt: codingDraft.task.prompt, expectedTitle: codingDraft.task.title,
+          ...(needsOverrideReason ? { overrideReason: overrideReason.trim() } : {}),
+        }
+      } else if (parent && needsOverrideReason) body.overrideReason = overrideReason.trim()
+      if (reviseForm.editNote.trim()) body.editNote = reviseForm.editNote.trim().slice(0, 500)
+      for (const field of ['productFeedback', 'overallComment', 'efficiencyComment', 'qualityComment'] as const) {
+        if (reviseForm[field] !== (parent?.[field] || '')) body[field] = reviseForm[field]
       }
-      if (reviseForm.overallComment !== (viewedReport?.overallComment || '')) {
-        body.overallComment = reviseForm.overallComment
+      if (reviseForm.trajectoryAnalysis !== (parent?.trajectoryAnalysis || '')) {
+        body.trajectoryAnalysis = reviseForm.trajectoryAnalysis.trim() ? reviseForm.trajectoryAnalysis : '未提供轨迹截图。'
       }
-      if (reviseForm.efficiencyComment !== (viewedReport?.efficiencyComment || '')) {
-        body.efficiencyComment = reviseForm.efficiencyComment
-      }
-      if (reviseForm.qualityComment !== (viewedReport?.qualityComment || '')) {
-        body.qualityComment = reviseForm.qualityComment
-      }
-      if (reviseForm.trajectoryAnalysis !== (viewedReport?.trajectoryAnalysis || '')) {
-        body.trajectoryAnalysis = reviseForm.trajectoryAnalysis
-      }
-      if (overallScore !== viewedReport?.overallScore) {
+      if (overallScore !== parent?.overallScore) {
         body.overallScore = overallScore
       }
-      if (efficiencyScore !== viewedReport?.efficiencyScore) {
+      if (efficiencyScore !== parent?.efficiencyScore) {
         body.efficiencyScore = efficiencyScore
       }
-      if (qualityScore !== viewedReport?.qualityScore) {
+      if (qualityScore !== parent?.qualityScore) {
         body.qualityScore = qualityScore
       }
+      if (Object.keys(body).length === 0) {
+        setReviseFormError('没有修改可保存。请修改报告内容或填写修订说明。')
+        return
+      }
 
-      const res = await fetch('/api/tasks/' + task.id + '/models/' + currentModelId + '/reports/' + selectedReportId, {
+      setReviseSaving(true)
+      const payload = JSON.stringify(body)
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (parent) {
+        if (draft.attempt?.body !== payload) {
+          const bytes = crypto.getRandomValues(new Uint8Array(16))
+          draft.attempt = { body: payload, key: Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('') }
+        }
+        headers['Idempotency-Key'] = draft.attempt.key
+      } else {
+        headers['If-None-Match'] = '*'
+      }
+      const res = await fetch(draft.url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        headers,
+        body: payload,
       })
-      // Safely parse JSON to handle non-JSON error responses
-      const text = await res.text()
-      let data: { error?: string } = {}
-      try { data = text ? JSON.parse(text) : {} } catch { data = { error: '服务器返回了非预期内容' } }
-      if (!res.ok) throw new Error(data.error || '修订失败，请稍后重试')
+      const data = await res.json().catch(() => null)
+      if (!res.ok) {
+        if (!parent && res.status === 412) {
+          onRefresh()
+          setReviseFormError('此模型已有首评。请复制需保留的草稿，再关闭窗口查看已保存的版本。')
+          return
+        }
+        const reason = typeof data?.error === 'string' ? data.error : `保存失败（HTTP ${res.status}）`
+        setReviseFormError(res.status >= 500 ? `${reason}。${unconfirmed}` : reason)
+        return
+      }
+      if (!isValidCuid(data?.report?.id)) {
+        setReviseFormError(unconfirmed)
+        return
+      }
 
-      showNote('ok', '修订已保存为新版本')
-      setReviseOpen(false)
+      setSelectedReportId(data.report.id)
+      if (codingInput && !matchesCodingReceipt(data.report.codingReviewSummary,
+        codingInput.result.suggestedOverall, needsOverrideReason ? overrideReason.trim() : null)) {
+        setSavedWithoutReceipt(true)
+        setReviseFormError('报告已创建，但服务未确认结构化评分依据。可复制保留草稿，关闭后在版本历史下载外审 JSON 核对。')
+        onRefresh()
+        return
+      }
+      showNote('ok', parent ? '修订已保存为新版本' : '已保存人工初评')
+      setEditorMode(null)
       onRefresh()
       // 重新加载版本列表
       if (currentModelId) loadReportVersions()
-    } catch (e) {
-      showNote('err', errorMessage(e) || '修订失败')
+    } catch {
+      setReviseFormError(unconfirmed)
     } finally {
       setReviseSaving(false)
-    }
-  }
-
-  function sourceLabel(source: string): string {
-    switch (source) {
-      case 'AI_GENERATED': return 'AI 生成'
-      case 'AI_ADJUSTED': return 'AI 调整'
-      case 'MANUAL': return '人工修订'
-      default: return source
     }
   }
 
@@ -551,8 +629,8 @@ export default function StepReport({ task, onRefresh }: Props) {
           <Lightbulb className="h-4 w-4 text-amber-400 flex-shrink-0 mt-0.5" />
           <div className="text-[12px] text-gray-400 leading-relaxed">
             <span className="text-gray-300 font-medium">操作指引：</span>
-            点击「生成评估报告」让 AI 基于已上传的截图和产物撰写完整评估报告。生成后你可以查看各模型排名、评分矩阵、优劣势分析。
-            报告模块使用第一人称「我」撰写，可通过顶部「复制 MD」一键复制 5 模块正文到外部评测平台。
+            在模型卡片中点击「人工录入首评」即可填写分数和依据。配置 AI 后也可以点击「生成评估报告」。
+            保存报告后可比较不同模型的评分，在版本历史中查看或导出修订。
             <span className="block mt-1.5 text-cyan-200/80">
               其中「产物效果反馈」必须基于测试者上传的本地验收截图；「轨迹分析」在未上传执行轨迹截图时将明确显示「未提供轨迹截图」。
             </span>
@@ -700,22 +778,23 @@ export default function StepReport({ task, onRefresh }: Props) {
               <div className="flex items-center gap-2">
                 {latestReport && (
                   <>
-                    <Button
+                    {task.canEditReports && <Button
                       variant="secondary"
                       size="sm"
-                      onClick={openRevise}
-                      disabled={!viewedReport}
+                      onClick={() => openReportEditor('revision')}
+                      disabled={!selectedReportDetail || selectedReportDetail.id !== selectedReportId}
                       title="人工修订评分和评论"
                     >
                       <Edit3 className="h-3.5 w-3.5" />
                       人工修订
-                    </Button>
-                    {isViewingHistorical && (
+                    </Button>}
+                    {task.canEditReports && detailError && <Button variant="ghost" size="sm" onClick={detail.refresh}>重试加载版本详情</Button>}
+                    {newestKnown && selectedReportId !== newestKnown.id && (
                       <Button
                         variant="ghost"
                         size="sm"
                         onClick={() => {
-                          setSelectedReportId(latestReport.id)
+                          setSelectedReportId(newestKnown.id)
                         }}
                       >
                         回到最新版
@@ -812,7 +891,11 @@ export default function StepReport({ task, onRefresh }: Props) {
                     </div>
                     <div className="flex-1">
                       <h4 className="text-[13px] font-medium text-white">版本历史</h4>
-                      <p className="text-[11px] text-gray-500">{reportVersions.length} 个版本</p>
+                      <p className="text-[11px] text-gray-400">
+                        {reportVersions.length} 个版本
+                        {viewedReport && ` · 当前查看：${formatReportVersion(viewedReport.version)}`}
+                        {' · 最新：'}{formatReportVersion(newestKnown?.version)}
+                      </p>
                     </div>
                     {versionsOpen
                       ? <ChevronUp className="h-4 w-4 text-gray-500" />
@@ -836,10 +919,11 @@ export default function StepReport({ task, onRefresh }: Props) {
                         <div className="space-y-1.5 max-h-64 overflow-y-auto">
                           {reportVersions.map((v) => {
                             const isActive = (selectedReportId || latestReport?.id) === v.id
-                            const isLatest = v.id === latestReport?.id
+                            const isLatest = v.id === newestKnown?.id
                             return (
                               <button
                                 key={v.id}
+                                aria-pressed={isActive}
                                 onClick={() => {
                                   setSelectedReportId(v.id)
                                 }}
@@ -861,7 +945,7 @@ export default function StepReport({ task, onRefresh }: Props) {
                                     'text-[10px] px-1.5 py-0.5 rounded border',
                                     sourceBadgeColor(v.source)
                                   )}>
-                                    {sourceLabel(v.source)}
+                                    {formatReportSource(v.source, v.version)}
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between mt-1">
@@ -898,6 +982,30 @@ export default function StepReport({ task, onRefresh }: Props) {
                           <AlertTriangle className="h-3 w-3" /> {detailError}
                         </div>
                       )}
+
+                      {viewedReport && <div className="space-y-1">
+                        <a
+                          href={`/api/tasks/${task.id}/export?format=md&modelId=${selectedModel.id}&reportId=${viewedReport.id}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded py-1 text-xs text-indigo-300 underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-indigo-400"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          导出所选版本 Markdown
+                        </a>
+                        <div>
+                          <a
+                            href={`/api/tasks/${task.id}/export?format=external-review&modelId=${selectedModel.id}&reportId=${viewedReport.id}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded py-1 text-xs text-indigo-300 underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-indigo-400"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            导出所选版本外审 JSON
+                          </a>
+                          <p className="text-[11px] text-gray-400">文件包含此版本已冻结的题面与评分输入。缺失的依据会标明未知，请核对后再交付。</p>
+                        </div>
+                      </div>}
 
                       {/* 生成依据摘要 */}
                       {selectedReportDetail?.generationSnapshot != null && (
@@ -1032,13 +1140,21 @@ export default function StepReport({ task, onRefresh }: Props) {
                   <h4 className="text-[15px] font-medium text-white mb-1.5">
                     尚未生成 <span className="mono text-cyan-300">{selectedModel.modelCode}</span> 的评估报告
                   </h4>
-                  <p className="text-[13px] text-gray-500 max-w-sm mb-5">
-                    可先生成效率、质量、综合与轨迹分析；上传产物效果截图后可补齐产物效果反馈。
-                  </p>
-                  <Button onClick={() => generateReport(selectedModel.id)} size="sm">
-                    <Sparkles className="h-3.5 w-3.5" />
-                    开始生成评估报告
-                  </Button>
+                  {task.canEditReports && <>
+                    <p className="text-[13px] text-gray-500 max-w-sm mb-5">
+                      核对模型产物后，可按任务标准录入综合、效率、质量三项评分。
+                    </p>
+                    <div className="flex flex-wrap justify-center gap-2">
+                      <Button onClick={() => openReportEditor('initial')} size="sm">
+                        <Edit3 className="h-3.5 w-3.5" />
+                        人工录入首评
+                      </Button>
+                      <Button onClick={() => generateReport(selectedModel.id)} size="sm" variant="secondary">
+                        <Sparkles className="h-3.5 w-3.5" />
+                        开始生成评估报告
+                      </Button>
+                    </div>
+                  </>}
                 </div>
               ) : null}
             </div>
@@ -1053,45 +1169,57 @@ export default function StepReport({ task, onRefresh }: Props) {
 
       {/* 人工修订弹窗 */}
       {reviseOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
+        <dialog
+          ref={reviseDialog}
+          className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none items-center justify-center bg-transparent p-4 text-gray-100 open:flex backdrop:bg-black/60 backdrop:backdrop-blur-sm"
           aria-labelledby="revise-dialog-title"
-          onClick={(e) => { if (e.target === e.currentTarget) setReviseOpen(false) }}
-          onKeyDown={(e) => { if (e.key === 'Escape') setReviseOpen(false) }}
+          onClick={(e) => { if (!reviseSaving && e.target === e.currentTarget) setEditorMode(null) }}
+          onCancel={(e) => {
+            e.preventDefault()
+            if (!reviseSaving) setEditorMode(null)
+          }}
         >
-          <div className="panel p-5 w-full max-w-2xl max-h-[85vh] overflow-y-auto">
+          <div className="panel bg-zinc-900 p-5 w-full max-w-2xl max-h-[85vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
               <div className="flex items-center gap-2">
                 <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-amber-500/20 to-orange-500/20 border border-white/10 flex items-center justify-center">
                   <Edit3 className="h-4 w-4 text-amber-300" />
                 </div>
                 <div>
-                  <h3 id="revise-dialog-title" className="font-medium">人工修订报告</h3>
-                  <p className="text-xs text-gray-500">将创建一个新版本，原版本保留</p>
+                  <h3 id="revise-dialog-title" className="font-medium">{editorMode === 'initial' ? '人工录入首评' : '人工修订报告'}</h3>
+                  <p className="text-xs text-gray-500">{editorMode === 'initial'
+                    ? `为 ${selectedModel?.modelCode} 填写评分和依据，保存为 v1。`
+                    : '将创建一个新版本，原版本保留'}</p>
                 </div>
               </div>
               <button
-                onClick={() => setReviseOpen(false)}
+                onClick={() => setEditorMode(null)}
+                disabled={reviseSaving}
                 className="p-1.5 rounded-md hover:bg-white/5 text-gray-500 hover:text-gray-300"
-                aria-label="关闭修订弹窗"
+                aria-label={editorMode === 'initial' ? '关闭首评弹窗' : '关闭修订弹窗'}
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="space-y-4">
-              {reviseFormError && (
-                <div className="text-xs px-3 py-2 rounded-lg border bg-red-500/10 text-red-300 border-red-500/20 flex items-center gap-2">
-                  <AlertTriangle className="h-3.5 w-3.5 flex-shrink-0" />
-                  <span>{reviseFormError}</span>
+            <fieldset className="space-y-4" disabled={reviseSaving}>
+              {(editorMode === 'initial' || editorContext?.independentCodingReview) && (
+                <CodingReviewFields taskId={task.id} independent={editorMode === 'revision'}
+                  draft={codingDraft} setDraft={setCodingDraft} review={codingInput} />
+              )}
+              {editorMode === 'revision' && editorContext?.parentReview && (
+                <div className="space-y-1 rounded-lg border border-white/10 p-3 text-sm">
+                  <p>冻结建议综合分 {editorContext.parentReview.suggestedOverall} 分，所选版本综合评分 {editorContext.parentScore} 分。</p>
+                  {editorContext.parentReview.overrideReason && (
+                    <p className="whitespace-pre-wrap text-xs text-gray-400">所选版本调整理由 · {editorContext.parentReview.overrideReason}</p>
+                  )}
                 </div>
               )}
               <div className="grid grid-cols-3 gap-3">
                 <div className="space-y-1.5">
-                  <Label>综合评分</Label>
+                  <Label htmlFor="revision-overall-score">综合评分</Label>
                   <Input
+                    id="revision-overall-score"
                     type="number"
                     min={1}
                     max={10}
@@ -1102,8 +1230,9 @@ export default function StepReport({ task, onRefresh }: Props) {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>交付效率</Label>
+                  <Label htmlFor="revision-efficiency-score">交付效率</Label>
                   <Input
+                    id="revision-efficiency-score"
                     type="number"
                     min={1}
                     max={10}
@@ -1114,8 +1243,9 @@ export default function StepReport({ task, onRefresh }: Props) {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>产物质量</Label>
+                  <Label htmlFor="revision-quality-score">产物质量</Label>
                   <Input
+                    id="revision-quality-score"
                     type="number"
                     min={1}
                     max={10}
@@ -1127,9 +1257,15 @@ export default function StepReport({ task, onRefresh }: Props) {
                 </div>
               </div>
 
+              {needsOverrideReason && <div className="space-y-1.5">
+                <Label htmlFor="coding-override-reason">综合分调整理由</Label>
+                <Textarea id="coding-override-reason" value={overrideReason} maxLength={500} onChange={event => setOverrideReason(event.target.value)} rows={2} />
+              </div>}
               <div className="space-y-1.5">
-                <Label>产物效果反馈</Label>
+                <Label htmlFor="revision-product-feedback">产物效果反馈</Label>
                 <Textarea
+                  id="revision-product-feedback"
+                  placeholder={editorMode === 'initial' ? '已上传验收截图时填写截图所示结果。未上传时留空。' : undefined}
                   value={reviseForm.productFeedback}
                   onChange={e => setReviseForm(p => ({ ...p, productFeedback: e.target.value }))}
                   rows={3}
@@ -1138,8 +1274,9 @@ export default function StepReport({ task, onRefresh }: Props) {
               </div>
 
               <div className="space-y-1.5">
-                <Label>综合评价</Label>
+                <Label htmlFor="revision-overall-comment">综合评价</Label>
                 <Textarea
+                  id="revision-overall-comment"
                   value={reviseForm.overallComment}
                   onChange={e => setReviseForm(p => ({ ...p, overallComment: e.target.value }))}
                   rows={3}
@@ -1149,8 +1286,9 @@ export default function StepReport({ task, onRefresh }: Props) {
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <Label>交付效率评论</Label>
+                  <Label htmlFor="revision-efficiency-comment">交付效率评论</Label>
                   <Textarea
+                    id="revision-efficiency-comment"
                     value={reviseForm.efficiencyComment}
                     onChange={e => setReviseForm(p => ({ ...p, efficiencyComment: e.target.value }))}
                     rows={3}
@@ -1158,8 +1296,9 @@ export default function StepReport({ task, onRefresh }: Props) {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>产物质量评论</Label>
+                  <Label htmlFor="revision-quality-comment">产物质量评论</Label>
                   <Textarea
+                    id="revision-quality-comment"
                     value={reviseForm.qualityComment}
                     onChange={e => setReviseForm(p => ({ ...p, qualityComment: e.target.value }))}
                     rows={3}
@@ -1169,8 +1308,9 @@ export default function StepReport({ task, onRefresh }: Props) {
               </div>
 
               <div className="space-y-1.5">
-                <Label>轨迹分析</Label>
+                <Label htmlFor="revision-trajectory-analysis">轨迹分析</Label>
                 <Textarea
+                  id="revision-trajectory-analysis"
                   value={reviseForm.trajectoryAnalysis}
                   onChange={e => setReviseForm(p => ({ ...p, trajectoryAnalysis: e.target.value }))}
                   rows={3}
@@ -1178,36 +1318,45 @@ export default function StepReport({ task, onRefresh }: Props) {
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <Label>修订说明</Label>
+              {editorMode === 'revision' && <div className="space-y-1.5">
+                <Label htmlFor="revision-edit-note">修订说明</Label>
                 <Input
+                  id="revision-edit-note"
                   value={reviseForm.editNote}
                   onChange={e => setReviseForm(p => ({ ...p, editNote: e.target.value }))}
                   placeholder="为什么要修改？（可选）"
                   className="bg-white/[0.02] border-white/[0.07]"
                 />
-              </div>
-            </div>
+              </div>}
+            </fieldset>
 
+            {reviseFormError && (
+              <div role="alert" className="mt-4 text-xs px-3 py-2 rounded-lg border bg-red-500/10 text-red-300 border-red-500/20 flex items-center gap-2">
+                <AlertTriangle className="h-3.5 w-3.5 flex-shrink-0" />
+                <span>{reviseFormError}</span>
+              </div>
+            )}
             <div className="flex items-center justify-end gap-2 mt-5 pt-4 border-t border-white/[0.07]">
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => setReviseOpen(false)}
+                onClick={() => setEditorMode(null)}
+                disabled={reviseSaving}
               >
-                取消
+                {savedWithoutReceipt ? '关闭并核对报告' : '取消'}
               </Button>
               <Button
                 size="sm"
                 onClick={submitRevise}
+                disabled={savedWithoutReceipt}
                 loading={reviseSaving}
                 loadingText="提交中..."
               >
-                保存为新版本
+                {editorMode === 'initial' ? '保存首评' : '保存为新版本'}
               </Button>
             </div>
           </div>
-        </div>
+        </dialog>
       )}
     </div>
   )

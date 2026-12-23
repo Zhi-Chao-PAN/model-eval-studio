@@ -160,16 +160,17 @@ const doc = `# Model Test Assistant - 产品需求文档
 - SESSION_SECRET：会话加密密钥（32 字符以上）
 - ENCRYPTION_KEY：API Key 加密密钥（32 字符）
 - DATABASE_URL：PostgreSQL 连接串（Neon）
+- DIRECT_URL：指向同一数据库和 schema 的 PostgreSQL 直连串
 - ADMIN_USERNAME：初始管理员用户名
 - ADMIN_PASSWORD：初始管理员密码
 
 ### Vercel 部署步骤
 1. 连接 GitHub 仓库
 2. 配置环境变量
-3. 配置 Build Command: pnpm build
+3. 配置 Build Command 为 pnpm build。VERCEL_ENV=production 时由仓库脚本初始化空 schema 或应用增量迁移
 4. 配置 Install Command: pnpm install
 5. 添加 Neon Postgres 集成
-6. 部署后运行 prisma migrate 和 seed
+6. 首次部署后，向进程注入目标数据库连接及非空的 \`ADMIN_USERNAME\`、\`ADMIN_PASSWORD\`，执行 \`pnpm --silent init:admin\`。同名管理员重跑成功并保留原密码。同名普通用户会使初始化失败，其角色和密码保持原值。手动迁移使用 \`pnpm db:deploy-prod\`。[发布预检与迁移恢复](report-rollout.md)
 
 ## 后续规划
 - 接入 Vercel Blob 存储原始文件

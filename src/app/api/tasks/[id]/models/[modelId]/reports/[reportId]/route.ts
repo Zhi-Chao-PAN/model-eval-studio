@@ -2,11 +2,15 @@ import { NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { requireAuth } from '@/lib/session'
 import { apiError, safeServerError } from '@/lib/api-error'
-import { createReportRevision } from '@/lib/report-versioning'
+import {
+  createReportRevision, findReviewParentVersion, identifyRevisionSubmission,
+  reportResponseConfig, reportReviewBinding, ReportRevisionError,
+} from '@/lib/report-versioning'
+import { CodingReviewError, getCodingReviewSummary, hasCodingReview, parseCodingReviewInput } from '@/lib/coding-review'
+import { manualRevisionInput } from '@/lib/report-revision-input'
 import { getTaskAccess, requireAccess } from '@/lib/task-access'
-import { validateScores } from '@/lib/score-validation'
 import { consumeRateLimit, rateLimitResponse } from '@/lib/rate-limit'
-import { clampDbText, clampRequiredText, DB_TEXT_LIMITS, isValidCuid } from '@/lib/utils'
+import { isValidCuid } from '@/lib/utils'
 
 // 获取单条报告详情（含生成依据快照）
 export async function GET(
@@ -40,13 +44,20 @@ export async function GET(
     let generationConfig: unknown = null
     try {
       if (report.generationSnapshot) generationSnapshot = JSON.parse(report.generationSnapshot)
-      if (report.generationConfig) generationConfig = JSON.parse(report.generationConfig)
+      const config = reportResponseConfig(report.generationConfig)
+      if (config) generationConfig = JSON.parse(config)
     } catch {
       // 解析失败不影响主流程（快照损坏时继续返回其余字段）
     }
 
     return NextResponse.json({
-      report: { ...report, generationSnapshot, generationConfig },
+      report: {
+        ...report, generationSnapshot, generationConfig,
+        codingReviewSummary: report.source === 'MANUAL' && hasCodingReview(report.generationConfig)
+          ? getCodingReviewSummary(report.generationConfig, reportReviewBinding(report), report.overallScore,
+            await findReviewParentVersion(report.parentReportId, modelId))
+          : null,
+      },
     })
   } catch (err) {
     const { message } = safeServerError(err, 'report-detail')
@@ -87,61 +98,30 @@ export async function POST(
     })
     if (!model) return apiError('模型不存在', 404)
 
-    const existingReport = await prisma.modelReport.findFirst({
-      where: { id: reportId, taskModelId: modelId },
-    })
-    if (!existingReport) return apiError('报告不存在', 404)
-
     const body = await request.json().catch(() => null)
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return apiError('请求内容格式无效', 400)
     }
-
-    const {
-      productFeedback,
-      overallScore,
-      overallComment,
-      efficiencyScore,
-      efficiencyComment,
-      qualityScore,
-      qualityComment,
-      trajectoryAnalysis,
-      editNote,
-    } = body as Record<string, unknown>
-
-    // 统一评分校验（综合 1-10 整数步长；效率/质量 1-10 步长 0.5）
-    const scoreErr = validateScores({ overallScore, efficiencyScore, qualityScore })
-    if (scoreErr) return apiError(scoreErr, 400)
-
-    // 类型校验与文本截断
-    const asString = (v: unknown): string => {
-      if (v == null) return ''
-      if (typeof v === 'string') return v
-      return String(v)
-    }
-
-    // editNote 长度限制（截断到 500 字符以内）
-    const safeEditNote =
-      typeof editNote === 'string' && editNote.trim() ? editNote.trim().slice(0, 500) : null
-
+    const changes = manualRevisionInput.safeParse(body)
+    if (!changes.success) return apiError(changes.error.issues[0].message, 400)
+    const codingReview = 'codingReview' in body ? parseCodingReviewInput(body.codingReview) : undefined
+    const patch = { ...changes.data, codingReview }
+    const scope = { taskModelId: modelId, parentReportId: reportId, editedById: session.userId }
     const report = await createReportRevision({
-      taskModelId: modelId,
-      parentReportId: reportId,
+      ...patch,
+      ...scope,
       source: 'MANUAL',
-      editedById: session.userId,
-      editNote: safeEditNote ?? undefined,
-      productFeedback: clampRequiredText(asString(productFeedback), DB_TEXT_LIMITS.COMMENT),
-      overallScore: Number(overallScore),
-      overallComment: clampRequiredText(asString(overallComment), DB_TEXT_LIMITS.COMMENT),
-      efficiencyScore: Number(efficiencyScore),
-      efficiencyComment: clampRequiredText(asString(efficiencyComment), DB_TEXT_LIMITS.COMMENT),
-      qualityScore: Number(qualityScore),
-      qualityComment: clampRequiredText(asString(qualityComment), DB_TEXT_LIMITS.COMMENT),
-      trajectoryAnalysis: clampDbText(asString(trajectoryAnalysis) || '未提供轨迹截图。', DB_TEXT_LIMITS.ANALYSIS) ?? '未提供轨迹截图。',
+      submission: identifyRevisionSubmission(request.headers.get('Idempotency-Key'), scope, patch),
     })
 
-    return NextResponse.json({ report })
+    return NextResponse.json({ report: {
+      ...report, generationConfig: reportResponseConfig(report.generationConfig),
+      codingReviewSummary: codingReview === undefined ? undefined
+        : getCodingReviewSummary(report.generationConfig, reportReviewBinding(report), report.overallScore,
+          await findReviewParentVersion(report.parentReportId, modelId)),
+    } })
   } catch (err) {
+    if (err instanceof ReportRevisionError || err instanceof CodingReviewError) return apiError(err.message, err.status)
     const { message } = safeServerError(err, 'report-revision')
     return apiError('创建修订版失败：' + message, 500)
   }

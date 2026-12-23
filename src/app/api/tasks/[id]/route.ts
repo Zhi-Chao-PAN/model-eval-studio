@@ -5,7 +5,7 @@ import { requireAuth } from '@/lib/session'
 import { logAudit } from '@/lib/audit'
 import { deleteArtifactFile } from '@/lib/artifact-storage'
 import { parseTrajectoryScreenshots } from '@/lib/trajectory-screenshots'
-import { getTaskAccess, requireAccess } from '@/lib/task-access'
+import { getTaskAccess, hasAccessLevel, requireAccess } from '@/lib/task-access'
 import { clampDbText, isValidCuid } from '@/lib/utils'
 import { consumeRateLimit, rateLimitResponse } from '@/lib/rate-limit'
 import { safeServerError } from '@/lib/api-error'
@@ -123,6 +123,7 @@ export async function GET(
     return NextResponse.json({
       task: {
         ...task,
+        canEditReports: hasAccessLevel(access, 'EDITOR'),
         models: task.models.map(model => ({ ...model, screenshotUrls: undefined, verificationScreenshotUrls: undefined })),
         messages: [...task.messages].reverse(),
       },

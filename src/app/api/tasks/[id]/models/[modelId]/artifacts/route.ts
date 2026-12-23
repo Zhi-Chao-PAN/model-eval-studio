@@ -31,6 +31,18 @@ async function requireModel(taskId: string, modelId: string) {
   })
 }
 
+// Match getUserAiConfig's required fields without loading their values or checking a provider.
+async function hasSavedAiConfig(userId: string): Promise<boolean | null> {
+  try {
+    return (await prisma.user.count({
+      where: { id: userId, aiBaseUrl: { not: '' }, aiModelName: { not: '' }, aiApiKey: { not: '' } },
+    })) > 0
+  } catch {
+    // The artifact has already been saved. An unavailable hint must not turn that into an upload error.
+    return null
+  }
+}
+
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string; modelId: string }> },
@@ -131,7 +143,7 @@ export async function POST(
       })
       artifactCount = 1
       status = 'success'
-      return NextResponse.json({ artifact })
+      return NextResponse.json({ artifact, hasAiConfig: await hasSavedAiConfig(session.userId) })
     }
 
     if (!contentType.includes('multipart/form-data')) {
@@ -269,7 +281,7 @@ export async function POST(
 
     artifactCount = created.length
     status = 'success'
-    return NextResponse.json({ artifacts: created })
+    return NextResponse.json({ artifacts: created, hasAiConfig: await hasSavedAiConfig(session.userId) })
   } catch (error: unknown) {
     const { message } = safeServerError(error, 'ARTIFACT_UPLOAD')
     errorMsg = message

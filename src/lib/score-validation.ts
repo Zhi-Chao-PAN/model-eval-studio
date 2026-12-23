@@ -27,19 +27,15 @@ function validateOne(value: unknown, label: string, c: ScoreConstraints): string
     if (c.required) return label + '必填'
     return null
   }
-  if (typeof value !== 'number' || Number.isNaN(value)) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
     return label + '必须是数字'
   }
   const { min = 1, max = 10, step } = c
   if (value < min || value > max) {
     return label + '必须在 ' + min + '-' + max + ' 之间'
   }
-  if (step && step > 0) {
-    const multiples = 1 / step
-    const rounded = Math.round(value * multiples) / multiples
-    if (Math.abs(rounded - value) > 1e-9) {
-      return label + '步长必须为 ' + step
-    }
+  if (step && step > 0 && !Number.isInteger(value / step)) {
+    return label + '步长必须为 ' + step
   }
   return null
 }
