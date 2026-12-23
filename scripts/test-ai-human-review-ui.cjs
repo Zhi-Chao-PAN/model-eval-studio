@@ -149,6 +149,20 @@ async function visit({ origin, callbacks, auth, provider, prisma, temp, baseline
     await candidate({ page, ctx, button, row, dialog, taskURL, base, v1, exportVersion, openHistory })
     assert.ok(isDeepStrictEqual(await parentRow(), before), 'The entire original AI v1 database row must remain unchanged')
     console.log('PASS all stored AI v1 columns remained unchanged across both revisions and downloads.')
+    // The local worker app stores uploads in its disposable working directory.
+    // A parser failure can still return HTTP 200, so inspect the persisted preview.
+    const workbook = new (require('exceljs').Workbook)()
+    workbook.addWorksheet('合成复核').addRow(['A', 7.5])
+    const multipart = {
+      files: { name: 'review.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        buffer: await workbook.xlsx.writeBuffer() },
+    }
+    const { artifacts } = await expectStatus(await api.post(base + '/artifacts', { maxRedirects: 0, multipart }))
+    assert.equal(artifacts.length, 1)
+    const stored = await prisma.modelArtifact.findUniqueOrThrow({ where: { id: artifacts[0].id } })
+    assert.equal(stored.parsedText, '## Sheet: 合成复核\n\nA | 7.5')
+    assert.equal(JSON.parse(stored.previewJson).renderMode, 'structured-table')
+    console.log('PASS local Next server parsed a multipart XLSX upload and persisted a structured preview.')
   } catch (error) {
     throw new Error(error.message.replaceAll(auth.username, '[redacted]').replaceAll(auth.password, '[redacted]'))
   } finally { await browser.close() }

@@ -104,7 +104,7 @@ AI 已生成首评时，评审者可在版本历史中独立录入 Coding 分项
 
 ## 技术栈
 
-- **框架**: Next.js 16 (App Router) + TypeScript
+- **框架**: Next.js 16.5.3 (App Router) + React 19.3.1 + TypeScript
 - **数据库**: PostgreSQL (推荐 Neon) + Prisma ORM
 - **样式**: Tailwind CSS 4 + lucide-react
 - **鉴权**: iron-session (cookie + 加密)
@@ -249,6 +249,24 @@ node --import tsx scripts/test-report-revision-ui.cjs "$PG_BIN" /tmp/model-eval-
 pnpm lint     # ESLint
 pnpm build    # 普通本地构建默认跳过数据库迁移
 ```
+
+### 8. 依赖与发布复验
+
+在没有启用生产迁移的本地终端运行以下检查。依赖审计需要连接包仓库。其余测试使用合成数据，无需启用付费模型。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm audit --prod
+pnpm audit
+pnpm test:security
+pnpm security:scan
+pnpm exec eslint src --max-warnings=0
+pnpm verify:release
+```
+
+仓库将 Workflow、ExcelJS 等依赖树中固定的旧版本通过 `pnpm.overrides` 切换到已验证的版本范围。升级上游时可逐项移除已不需要的覆盖，重新生成锁文件并执行上述审计。ExcelJS 由服务端 Node.js 加载，读取本地工作簿无需安装 S3 客户端。[本机复核演练](docs/external-review.md#复跑-ai-首评到人工外审)会通过本地开发服务器上传合成 XLSX，核对数据库中的解析值和表格预览。生产构建上传附件仍需要配置私有文件存储。
+
+发布检查包含单元测试、类型检查和生产构建。文件解析测试在内存里生成 XLSX、DOCX 和 PPTX，用缺损的表格检查 ZIP 内其他产物能否继续读取。后台 SDK 升级还要按[中断恢复手册](docs/worker-replay.md)复查队列接管、重复投递和已保存评分。
 
 ## 部署到 Vercel
 

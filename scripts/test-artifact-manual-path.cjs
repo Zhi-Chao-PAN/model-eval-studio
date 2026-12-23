@@ -117,6 +117,13 @@ async function checkBrowser(origin, fixture, stubURL, release, temp) {
     assert.equal(retry.status(), 202)
     await page.getByText(/已提交后台产物分析/).waitFor()
     console.log('PASS 返回产物步骤仍可显式启动分析；收到回环替身的 HTTP 202 提交回执')
+    // The production handler must reject a file POST without a same-origin browser context.
+    const missingOrigin = await ctx.request.post(origin + artifactPath, { maxRedirects: 0, multipart: {
+      files: { name: 'review.txt', mimeType: 'text/plain', buffer: Buffer.from(answer) },
+    } })
+    assert.equal(missingOrigin.status(), 403)
+    assert.match((await missingOrigin.json()).error, /CSRF/)
+    console.log('PASS 生产服务拒绝缺少来源的附件上传')
     assert.equal(forbiddenRequests, 0, 'Unexpected origin or unrelated POST')
   } finally { release(); await browser.close() }
 }

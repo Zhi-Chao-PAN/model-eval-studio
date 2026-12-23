@@ -2,6 +2,8 @@ import type { NextConfig } from "next";
 import { withWorkflow } from "workflow/next";
 
 const nextConfig: NextConfig = {
+  // ExcelJS reads local buffers in Node. Keep unzipper’s optional S3 adapter lazy.
+  serverExternalPackages: ["exceljs"],
   webpack: (config, { dev }) => {
     if (dev) {
       config.watchOptions = {
